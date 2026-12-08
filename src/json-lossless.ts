@@ -8,7 +8,13 @@
  * literal outside the safe range exact, either as a `bigint` or as its decimal
  * string. Every other value parses exactly as `JSON.parse` would: safe-range
  * integers and non-integer numbers stay `number`s.
+ *
+ * With `keepInexactNumbers`, a decimal literal that a double cannot hold
+ * exactly (e.g. `9999999999999999.99`) is kept as a {@link NumericLiteral}
+ * holding its source text, so a declared Decimal column can be decoded without
+ * rounding. Callers must resolve every `NumericLiteral` they receive.
  */
+import { NumericLiteral, isNumberExact } from './decimal';
 
 /** How integer literals outside the safe range are returned. */
 export type UnsafeIntegerMode = 'bigint' | 'string';
@@ -21,6 +27,10 @@ const INTEGER_LITERAL = /^-?(?:0|[1-9]\d*)$/;
 // inside ordinary strings, e.g. ids or timestamps, don't match) take the
 // native fast path.
 const MAYBE_UNSAFE_INTEGER = /(?:^|[[:,])\s*-?\d{16}/;
+
+// With keepInexactNumbers, a decimal literal needs 16 or more digits and dots
+// to be inexact in a double (a superset of the check above).
+const MAYBE_INEXACT_NUMBER = /(?:^|[[:,])\s*-?[\d.]{16}/;
 
 function convertUnsafe(literal: string, mode: UnsafeIntegerMode): unknown {
   return mode === 'bigint' ? BigInt(literal) : literal;
@@ -63,32 +73,42 @@ export function supportsReviverSource(): boolean {
  * @param mode - `'bigint'` (default) returns unsafe integers as `bigint`;
  *   `'string'` returns their exact decimal string
  * @param forceFallback - test hook: always use the portable parser
+ * @param keepInexactNumbers - keep decimal literals a double cannot hold
+ *   exactly as {@link NumericLiteral}s
  */
 export function parseJsonLossless(
   text: string,
   mode: UnsafeIntegerMode = 'bigint',
   forceFallback = false,
+  keepInexactNumbers = false,
 ): any {
-  if (!MAYBE_UNSAFE_INTEGER.test(text)) {
+  const gate = keepInexactNumbers ? MAYBE_INEXACT_NUMBER : MAYBE_UNSAFE_INTEGER;
+  if (!gate.test(text)) {
     return JSON.parse(text);
   }
   if (!forceFallback && supportsReviverSource()) {
     return JSON.parse(
       text,
       (_key: string, value: unknown, context?: { source?: string }) => {
+        if (typeof value !== 'number' || typeof context?.source !== 'string') {
+          return value;
+        }
+        const source = context.source;
+        if (!Number.isSafeInteger(value) && isUnsafeIntegerLiteral(source)) {
+          return convertUnsafe(source, mode);
+        }
         if (
-          typeof value === 'number' &&
-          !Number.isSafeInteger(value) &&
-          typeof context?.source === 'string' &&
-          isUnsafeIntegerLiteral(context.source)
+          keepInexactNumbers &&
+          source.length >= 16 &&
+          !isNumberExact(source)
         ) {
-          return convertUnsafe(context.source, mode);
+          return new NumericLiteral(source);
         }
         return value;
       },
     );
   }
-  return new LosslessParser(text, mode).parseDocument();
+  return new LosslessParser(text, mode, keepInexactNumbers).parseDocument();
 }
 
 /** Portable recursive-descent parser for runtimes without reviver `source`. */
@@ -98,6 +118,7 @@ class LosslessParser {
   constructor(
     private readonly text: string,
     private readonly mode: UnsafeIntegerMode,
+    private readonly keepInexactNumbers = false,
   ) {}
 
   parseDocument(): any {
@@ -261,6 +282,13 @@ class LosslessParser {
     this.pos += literal.length;
     if (isUnsafeIntegerLiteral(literal)) {
       return convertUnsafe(literal, this.mode);
+    }
+    if (
+      this.keepInexactNumbers &&
+      literal.length >= 16 &&
+      !isNumberExact(literal)
+    ) {
+      return new NumericLiteral(literal);
     }
     return Number(literal);
   }

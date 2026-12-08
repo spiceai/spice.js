@@ -54,6 +54,11 @@ import {
 } from './arrow-utils';
 import { normalizeSearchResponse } from './search-utils';
 import { parseJsonLossless } from './json-lossless';
+import {
+  decimalJsValue,
+  unscaledToDecimalText,
+  wordsToUnscaled,
+} from './decimal';
 import { Logger } from './logger';
 import { Param } from './param';
 
@@ -314,6 +319,16 @@ function describeMalformedConnection(entry: unknown): string | undefined {
   return undefined;
 }
 
+/**
+ * JSON-friendly value of an Arrow decimal: a number when a double holds it
+ * exactly, otherwise its exact decimal text (so digits are never rounded).
+ */
+function decimalToJsValue(value: any, scale: number): number | string {
+  return decimalJsValue(
+    unscaledToDecimalText(wordsToUnscaled(value as ArrayLike<number>), scale),
+  );
+}
+
 function wrapTableForDecimalConversion(table: Table): Table {
   const originalToArray = table.toArray.bind(table);
 
@@ -423,12 +438,10 @@ function wrapTableForDecimalConversion(table: Table): Table {
         ) {
           ensureConvertedRow();
           try {
-            const decimalStr = value.toString();
-            const scale = field.type.scale || 0;
-            convertedRow[field.name] =
-              scale > 0
-                ? parseFloat(decimalStr) / Math.pow(10, scale)
-                : parseFloat(decimalStr);
+            convertedRow[field.name] = decimalToJsValue(
+              value,
+              field.type.scale || 0,
+            );
           } catch (error) {
             convertedRow[field.name] = value.toString();
           }
@@ -1163,10 +1176,11 @@ export class SpiceClient {
     headers?: { [key: string]: string },
     signal?: AbortSignal,
   ): Promise<Table> {
-    // Use appropriate Accept header based on endpoint (use cached value)
-    const acceptHeader = this._isSpiceCloud
-      ? 'application/vnd.spiceai.sql.v1+json' // data.spiceai.io returns schema with 'data' field
-      : 'application/json'; // OSS returns plain JSON array
+    // Ask for the SQL v1 JSON format on every endpoint: it carries the result
+    // schema, so decimal and integer columns keep their declared types. A
+    // runtime that does not honor the header answers with a plain JSON array,
+    // which is still parsed (with types inferred from the values).
+    const acceptHeader = 'application/vnd.spiceai.sql.v1+json';
 
     const httpParameters = this.convertParametersForHttp(parameters);
 
@@ -1252,7 +1266,7 @@ export class SpiceClient {
     for (const line of lines) {
       try {
         // Lossless: Int64 values outside ±(2^53-1) stay exact (bigint).
-        const jsonData = parseJsonLossless(line);
+        const jsonData = parseJsonLossless(line, 'bigint', false, true);
         const sqlV1 = convertToSqlV1Format(jsonData, isSpiceAI);
 
         // Extract schema from first response
@@ -1296,7 +1310,7 @@ export class SpiceClient {
   ): Table {
     try {
       // Lossless: Int64 values outside ±(2^53-1) stay exact (bigint).
-      const jsonData = parseJsonLossless(body);
+      const jsonData = parseJsonLossless(body, 'bigint', false, true);
       const sqlV1 = convertToSqlV1Format(jsonData, isSpiceAI);
       const schema = normalizeSchema(sqlV1.schema);
       const rows = sqlV1.data;
@@ -1684,16 +1698,9 @@ export class SpiceClient {
               value.constructor?.name === 'DecimalBigNum'
             ) {
               try {
-                // Get the string representation and scale
-                const decimalStr = value.toString();
-                const scale = field.type.scale || 0;
-
-                // Apply the scale to get the actual decimal value
-                if (scale > 0) {
-                  const scaled = parseFloat(decimalStr) / Math.pow(10, scale);
-                  return scaled;
-                }
-                return parseFloat(decimalStr);
+                // Apply the scale to get the actual decimal value (exact text
+                // when a double cannot hold it)
+                return decimalToJsValue(value, field.type.scale || 0);
               } catch (error) {
                 // If conversion fails, return as string
                 return value.toString();
@@ -1802,7 +1809,12 @@ export class SpiceClient {
                 ) {
                   // Bigint first; normalizeUnsafeIntegers (below) applies the
                   // table's original schema so Float/Decimal leaves stay numbers.
-                  convertedRow[columnName] = parseJsonLossless(raw);
+                  convertedRow[columnName] = parseJsonLossless(
+                    raw,
+                    'bigint',
+                    false,
+                    true,
+                  );
                 } else if (field) {
                   convertedRow[columnName] = convertValue(
                     row[columnName],
@@ -1866,7 +1878,12 @@ export class SpiceClient {
 
       // Integers outside ±(2^53-1) come back as exact decimal strings, the
       // same values the Arrow Flight branch above returns.
-      const jsonData = parseJsonLossless(await response.text());
+      const jsonData = parseJsonLossless(
+        await response.text(),
+        'bigint',
+        false,
+        true,
+      );
       const executionTime = Date.now() - startTime;
 
       // Process timestamps in the data to match sql() behavior

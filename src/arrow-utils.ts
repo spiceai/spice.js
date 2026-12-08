@@ -1,5 +1,12 @@
 import {
+  Decimal,
+  Int8,
+  Int16,
+  Int32,
   Int64,
+  Uint8,
+  Uint16,
+  Uint32,
   Table,
   Uint64,
   Vector,
@@ -7,6 +14,14 @@ import {
   Utf8,
   vectorFromArray,
 } from 'apache-arrow';
+import {
+  NumericLiteral,
+  DecimalSpec,
+  decimalCellToUnscaled,
+  decimalSpecOf,
+  isDecimalDeclared,
+  unscaledToWords,
+} from './decimal';
 import { SqlV1JsonResponse } from './interfaces';
 
 /**
@@ -19,6 +34,7 @@ export function inferDataType(value: any): string {
     return Number.isInteger(value) ? 'int64' : 'float64';
   }
   if (typeof value === 'bigint') return 'int64';
+  if (value instanceof NumericLiteral) return 'float64';
   if (value instanceof Date) return 'timestamp';
   if (typeof value === 'string') return 'utf8';
   return 'utf8';
@@ -126,7 +142,7 @@ const INT64_MAX = (BigInt(1) << BigInt(63)) - BigInt(1);
 const UINT64_MAX = (BigInt(1) << BigInt(64)) - BigInt(1);
 
 function containsBigInt(value: any): boolean {
-  if (typeof value === 'bigint') return true;
+  if (typeof value === 'bigint' || value instanceof NumericLiteral) return true;
   if (Array.isArray(value)) return value.some(containsBigInt);
   if (value !== null && typeof value === 'object' && !(value instanceof Date)) {
     return Object.values(value).some(containsBigInt);
@@ -137,6 +153,7 @@ function containsBigInt(value: any): boolean {
 /** JSON.stringify that writes `bigint`s as exact (unquoted) integer literals. */
 export function stringifyValue(value: any): string {
   if (typeof value === 'bigint') return value.toString();
+  if (value instanceof NumericLiteral) return value.literal;
   if (Array.isArray(value)) {
     return (
       '[' +
@@ -174,12 +191,22 @@ export function stringifyValue(value: any): string {
  * - `json`: nested (List/Struct) values, kept as exact JSON text
  * - `number`: a column the server declares as a non-integer type (e.g.
  *   Float64), where the value is a double anyway; converted as before
+ * - `smallint`: a column declared Int8/16/32 or UInt8/16/32 whose values all
+ *   fit, built with that exact Arrow type (values stay `number`s) instead of
+ *   Float64, so a column's type matches the Arrow Flight path
+ * - `decimal`: a declared Decimal128/Decimal256 column, built as an Arrow
+ *   Decimal vector (the unscaled integer with the declared precision and
+ *   scale), the same type and values the Arrow Flight path returns
  */
-export type Int64ColumnPlan = 'int64' | 'uint64' | 'json' | 'number';
+export type Int64ColumnPlan =
+  'smallint' | 'int64' | 'uint64' | 'json' | 'number' | 'decimal';
 
 /** Declared non-integer numeric types, where values are doubles anyway. */
-export function isNonIntegerNumericDeclared(dataType: string): boolean {
-  return /^(?:float|double|decimal|numeric|real)/i.test(dataType.trim());
+export function isNonIntegerNumericDeclared(dataType: any): boolean {
+  if (typeof dataType === 'string') {
+    return /^(?:float|double|decimal|numeric|real)/i.test(dataType.trim());
+  }
+  return isDecimalDeclared(dataType);
 }
 
 /**
@@ -196,9 +223,22 @@ export function planInt64Columns(
     const values = rows.map((row: any) =>
       Array.isArray(row) ? row[idx] : row?.[col.name],
     );
+    // A declared Decimal128/Decimal256 column keeps its exact digits as an
+    // Arrow Decimal vector. A value that cannot be represented (malformed, or
+    // wider than the declared precision) falls through to the number handling.
+    const spec = decimalSpecOf(col.data_type);
+    if (spec && decimalColumnConvertible(values, spec)) {
+      plan.set(col.name, 'decimal');
+      return;
+    }
+    if (smallIntColumnFits(values, col.data_type)) {
+      plan.set(col.name, 'smallint');
+      return;
+    }
     if (!values.some(containsBigInt)) return;
 
     const declared = typeof col.data_type === 'string' ? col.data_type : '';
+    const declaredNonInteger = isNonIntegerNumericDeclared(col.data_type);
     const scalarIntegers = values.every(
       (v) =>
         v === null ||
@@ -219,7 +259,7 @@ export function planInt64Columns(
       plan.set(col.name, nested ? 'json' : 'number');
       return;
     }
-    if (isNonIntegerNumericDeclared(declared)) {
+    if (declaredNonInteger) {
       // e.g. Float64 / Decimal: not an Int64 column, keep prior behavior.
       plan.set(col.name, 'number');
       return;
@@ -242,6 +282,49 @@ export function planInt64Columns(
     }
   });
   return plan;
+}
+
+const SMALL_INT_TYPES: {
+  [name: string]: { type: () => any; min: number; max: number };
+} = {
+  int8: { type: () => new Int8(), min: -128, max: 127 },
+  int16: { type: () => new Int16(), min: -32768, max: 32767 },
+  int32: { type: () => new Int32(), min: -2147483648, max: 2147483647 },
+  uint8: { type: () => new Uint8(), min: 0, max: 255 },
+  uint16: { type: () => new Uint16(), min: 0, max: 65535 },
+  uint32: { type: () => new Uint32(), min: 0, max: 4294967295 },
+};
+
+function smallIntType(dataType: any) {
+  return typeof dataType === 'string'
+    ? SMALL_INT_TYPES[dataType.trim().toLowerCase()]
+    : undefined;
+}
+
+/** Whether a declared small-integer column holds only values of that type. */
+function smallIntColumnFits(values: any[], dataType: any): boolean {
+  const info = smallIntType(dataType);
+  if (!info) return false;
+  return values.every(
+    (v) =>
+      v === null ||
+      v === undefined ||
+      (typeof v === 'number' &&
+        Number.isInteger(v) &&
+        v >= info.min &&
+        v <= info.max),
+  );
+}
+
+function decimalColumnConvertible(values: any[], spec: DecimalSpec): boolean {
+  try {
+    for (const v of values) {
+      if (v !== null && v !== undefined) decimalCellToUnscaled(v, spec);
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Child data type of a declared List / LargeList / FixedSizeList type. */
@@ -273,10 +356,8 @@ function structChildTypes(dataType: any): Map<string, any> | null {
  * non-integer numeric type, i.e. a real unsafe integer.
  */
 function hasUnsafeIntegerLeaf(value: any, dataType: any): boolean {
-  if (typeof value === 'bigint') {
-    return !(
-      typeof dataType === 'string' && isNonIntegerNumericDeclared(dataType)
-    );
+  if (typeof value === 'bigint' || value instanceof NumericLiteral) {
+    return !isNonIntegerNumericDeclared(dataType);
   }
   if (Array.isArray(value)) {
     const childType = listChildType(dataType);
@@ -294,6 +375,7 @@ function hasUnsafeIntegerLeaf(value: any, dataType: any): boolean {
 /** Deep copy with every `bigint` turned back into a number. */
 function bigintsToNumbers(value: any): any {
   if (typeof value === 'bigint') return Number(value);
+  if (value instanceof NumericLiteral) return value.valueOf();
   if (!containsBigInt(value)) return value;
   if (Array.isArray(value)) return value.map(bigintsToNumbers);
   const out: any = {};
@@ -312,10 +394,27 @@ function bigintsToNumbers(value: any): any {
 function buildPlannedColumn(
   plan: Int64ColumnPlan | undefined,
   values: any[],
+  dataType?: any,
 ): any {
   switch (plan) {
     case undefined:
       return values;
+    case 'smallint':
+      return vectorFromArray(
+        values.map((v) => (v === undefined ? null : v)),
+        (smallIntType(dataType) as { type: () => any }).type(),
+      );
+    case 'decimal': {
+      const spec = decimalSpecOf(dataType) as DecimalSpec;
+      return vectorFromArray(
+        values.map((v) =>
+          v === null || v === undefined
+            ? null
+            : unscaledToWords(decimalCellToUnscaled(v, spec), spec.bitWidth),
+        ),
+        new Decimal(spec.scale, spec.precision, spec.bitWidth),
+      );
+    }
     case 'number':
       // Every bigint left here is a double anyway (declared non-integer leaf,
       // or a scalar column mixing them with floats): restore plain numbers.
@@ -420,8 +519,17 @@ function fieldDataType(field: any): any {
 
 function convertUnsafeInteger(value: any, dataType: any): any {
   if (value === null || value === undefined) return value;
+  if (value instanceof NumericLiteral) {
+    // A decimal the server declares exactly, kept as its exact text; any
+    // other column gets the double a plain JSON.parse would have produced.
+    return isDecimalDeclared(dataType) ? value.literal : value.valueOf();
+  }
   if (typeof value === 'bigint') {
-    if (typeof dataType === 'string' && isNonIntegerNumericDeclared(dataType)) {
+    if (isDecimalDeclared(dataType)) {
+      // An integer-valued Decimal outside the safe range: exact text.
+      return value.toString();
+    }
+    if (isNonIntegerNumericDeclared(dataType)) {
       return Number(value);
     }
     return value.toString();
@@ -535,6 +643,7 @@ function buildJsonArrowTable(
     columns[col.name] = buildPlannedColumn(
       int64Plan.get(col.name),
       columns[col.name],
+      col.data_type,
     );
   });
 
@@ -641,6 +750,21 @@ function serializeArrowType(type: any): any {
     const unitNames = ['Second', 'Millisecond', 'Microsecond', 'Nanosecond'];
     const unitName = unitNames[unit] || 'Millisecond';
     return { Timestamp: [unitName, type.timezone || null] };
+  }
+
+  // Handle Decimal types: { Decimal128: [precision, scale] }, as the runtime
+  // declares them (the default string form would be e.g. "Decimal[38e+10]").
+  if (
+    typeStr.startsWith('Decimal[') &&
+    Number.isInteger(type.precision) &&
+    Number.isInteger(type.scale)
+  ) {
+    return {
+      [type.bitWidth === 256 ? 'Decimal256' : 'Decimal128']: [
+        type.precision,
+        type.scale,
+      ],
+    };
   }
 
   // Handle List types: { List: { name: 'item', data_type: ..., nullable: true, dict_id: 0, dict_is_ordered: false, metadata: {} } }

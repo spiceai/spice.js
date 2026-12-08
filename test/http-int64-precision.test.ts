@@ -178,7 +178,10 @@ describe('jsonToArrowTable with lossless rows', () => {
     expect(typeOf(table, 'f')).toBe('Float64');
     expect(table.get(0)!.f).toBe(9007199254740992);
     expect(table.get(1)!.f).toBe(1.5);
-    expect(typeOf(table, 'd')).toBe('Float64');
+    // A declared Decimal keeps its exact digits as an Arrow Decimal vector.
+    expect(typeOf(table, 'd')).toBe('Decimal[38e0]');
+    expect(String(table.get(0)!.d)).toBe('123456789012345678901234567890');
+    expect(String(table.get(1)!.d)).toBe('1');
   });
 
   test('integers outside every 64-bit range stay exact as text', () => {
@@ -302,7 +305,7 @@ describe('SpiceClient HTTP results keep Int64 precision', () => {
     expect(chunks[1].toArray()[0].x).toBe('[9007199254740993]');
   });
 
-  test('sqlJson() keeps numbers for declared Float64/Decimal fields', async () => {
+  test('sqlJson() keeps numbers for declared Float64 and exact strings for unsafe Decimal fields', async () => {
     body =
       '{"row_count":1,"schema":{"fields":[{"name":"f","data_type":"Float64"},' +
       '{"name":"d","data_type":"Decimal128(20, 0)"},{"name":"big","data_type":"Int64"},' +
@@ -313,7 +316,7 @@ describe('SpiceClient HTTP results keep Int64 precision', () => {
     const result = await client.sqlJson('SELECT 1');
     expect(result.data[0]).toEqual({
       f: 9007199254740992,
-      d: 12345678901234567,
+      d: '12345678901234567',
       big: '9007199254740993',
       s: { id: '9007199254740993', n: 1 },
     });
@@ -527,16 +530,18 @@ describe('declared types survive lossless HTTP decoding', () => {
     ]);
   });
 
-  test('sql() honours bare-array data_type: Float64/Decimal stay numbers', async () => {
+  test('sql() honours bare-array data_type: Float64 stays a number, Decimal keeps exact digits', async () => {
     body = bareArraySchemaBody;
     const client = new SpiceClient({ httpUrl: 'http://localhost:8090' });
     const table = await client.sql('SELECT 1');
     expect(typeOfField(table, 'f')).toBe('Float64');
-    expect(typeOfField(table, 'd')).toBe('Float64');
+    expect(typeOfField(table, 'd')).toBe('Decimal[38e0]');
+    expect(String(table.get(0)!.d)).toBe('12345678901234567');
     expect(typeOfField(table, 'big')).toBe('Int64');
     const row: any = table.toArray()[0];
     expect(row.f).toBe(9007199254740992);
-    expect(row.d).toBe(12345678901234567);
+    // toArray() never rounds: a decimal a double cannot hold is exact text.
+    expect(row.d).toBe('12345678901234567');
     expect(row.big).toBe(BigInt('9007199254740993'));
   });
 
@@ -544,7 +549,7 @@ describe('declared types survive lossless HTTP decoding', () => {
     body = bareArraySchemaBody;
     const expected = {
       f: 9007199254740992,
-      d: 12345678901234567,
+      d: '12345678901234567',
       big: '9007199254740993',
     };
     const direct = await new SpiceClient({
@@ -554,7 +559,7 @@ describe('declared types survive lossless HTTP decoding', () => {
     const fallback = await fallbackClient().sqlJson('SELECT 1');
     expect(fallback.data[0]).toEqual(expected);
     expect(typeof fallback.data[0].f).toBe('number');
-    expect(typeof fallback.data[0].d).toBe('number');
+    expect(typeof fallback.data[0].d).toBe('string');
   });
 
   const floatNestedBody =

@@ -209,8 +209,8 @@ describe('Browser SpiceClient', () => {
             // Plain queries use raw SQL text — the format every endpoint
             // accepts, including Spice Cloud
             'Content-Type': 'text/plain',
-            // Local OSS runtime uses application/json
-            Accept: 'application/json',
+            // SQL v1 JSON on every endpoint: the result carries its schema
+            Accept: 'application/vnd.spiceai.sql.v1+json',
           }),
           body: 'SELECT * FROM test_table',
         }),
@@ -249,7 +249,7 @@ describe('Browser SpiceClient', () => {
             // Parameterized queries use the JSON envelope understood by the
             // OSS runtime
             'Content-Type': 'application/json',
-            Accept: 'application/json',
+            Accept: 'application/vnd.spiceai.sql.v1+json',
           }),
           body: JSON.stringify({
             sql: 'SELECT * FROM test_table WHERE id = $1',
