@@ -1196,10 +1196,10 @@ export class SpiceClient {
 
     const httpParameters = this.convertParametersForHttp(parameters);
 
-    // The JSON envelope ({sql, parameters}) is only understood by the OSS
-    // runtime, and only when Content-Type is exactly application/json.
-    // Spice Cloud parses every request body as raw SQL, so queries without
-    // parameters are sent as plain text — the format every endpoint accepts.
+    // Parameterless queries are sent as raw SQL text — the format every
+    // endpoint accepts. Parameterized queries use the JSON envelope
+    // ({sql, parameters}) with Content-Type application/json, which both
+    // the OSS runtime and Spice Cloud bind correctly.
     const hasHttpParameters = Array.isArray(httpParameters)
       ? httpParameters.length > 0
       : Object.keys(httpParameters).length > 0;
@@ -1209,10 +1209,6 @@ export class SpiceClient {
     if (!hasHttpParameters) {
       requestBody = queryText;
       contentType = 'text/plain';
-    } else if (this._isSpiceCloud) {
-      throw new Error(
-        'Parameterized queries over HTTP are not supported by Spice Cloud. Use Arrow Flight (gRPC) for parameterized queries.',
-      );
     } else {
       requestBody = stringifyWithBigInt({
         sql: queryText,
