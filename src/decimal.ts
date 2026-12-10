@@ -12,6 +12,15 @@ const ZERO = BigInt(0);
 const ONE = BigInt(1);
 const TEN = BigInt(10);
 
+/**
+ * Arrow's limits for a decimal type, as arrow-rs enforces them: at most 38
+ * digits for Decimal128 and 76 for Decimal256, and a signed 8-bit scale no
+ * larger than the precision. The schema comes from the endpoint, so anything
+ * outside these limits is rejected before it can size any arithmetic.
+ */
+const MAX_PRECISION = { 128: 38, 256: 76 } as const;
+const MIN_SCALE = -128;
+
 /** A declared Decimal128 / Decimal256 column type. */
 export interface DecimalSpec {
   bitWidth: 128 | 256;
@@ -42,10 +51,31 @@ export class NumericLiteral {
   }
 }
 
+function validSpec(
+  bitWidth: 128 | 256,
+  precision: unknown,
+  scale: unknown,
+): DecimalSpec | null {
+  if (
+    typeof precision !== 'number' ||
+    typeof scale !== 'number' ||
+    !Number.isInteger(precision) ||
+    !Number.isInteger(scale) ||
+    precision < 1 ||
+    precision > MAX_PRECISION[bitWidth] ||
+    scale < MIN_SCALE ||
+    scale > precision
+  ) {
+    return null;
+  }
+  return { bitWidth, precision, scale };
+}
+
 /**
  * Reads a declared decimal type: `{ Decimal128: [precision, scale] }`,
  * `{ Decimal256: [precision, scale] }`, or the string form
- * `Decimal128(38, 10)`. Returns `null` for any other type.
+ * `Decimal128(38, 10)`. Returns `null` for any other type, and for a
+ * precision or scale outside Arrow's limits.
  */
 export function decimalSpecOf(dataType: any): DecimalSpec | null {
   if (dataType === null || dataType === undefined) return null;
@@ -54,21 +84,17 @@ export function decimalSpecOf(dataType: any): DecimalSpec | null {
       dataType.trim(),
     );
     if (!match) return null;
-    return {
-      bitWidth: Number(match[1]) as 128 | 256,
-      precision: Number(match[2]),
-      scale: Number(match[3]),
-    };
+    return validSpec(
+      Number(match[1]) as 128 | 256,
+      Number(match[2]),
+      Number(match[3]),
+    );
   }
   if (typeof dataType === 'object' && !Array.isArray(dataType)) {
     for (const bitWidth of [128, 256] as const) {
       const args = dataType[`Decimal${bitWidth}`];
-      if (
-        Array.isArray(args) &&
-        Number.isInteger(args[0]) &&
-        Number.isInteger(args[1])
-      ) {
-        return { bitWidth, precision: args[0], scale: args[1] };
+      if (Array.isArray(args)) {
+        return validSpec(bitWidth, args[0], args[1]);
       }
     }
   }
@@ -92,12 +118,46 @@ function pow10(n: number): bigint {
   return TEN ** BigInt(n);
 }
 
+/** Number of '0' characters at the start of `digits`, by a linear scan. */
+function leadingZeros(digits: string): number {
+  let n = 0;
+  while (n < digits.length && digits.charCodeAt(n) === 48) n++;
+  return n;
+}
+
+/**
+ * Number of '0' characters at the end of `digits`, by a linear scan. A regex
+ * such as `/0+$/` retries from every zero in a run and is quadratic on a long
+ * run that ends in another digit.
+ */
+function trailingZeros(digits: string): number {
+  let n = 0;
+  while (n < digits.length && digits.charCodeAt(digits.length - 1 - n) === 48) {
+    n++;
+  }
+  return n;
+}
+
 /**
  * Decodes decimal text (`-12.30`, `1e-7`, `5`) into the unscaled integer for
  * the given scale. Throws when the value has non-zero digits beyond `scale`,
- * rather than rounding.
+ * rather than rounding, and when the unscaled integer has more than
+ * `precision` digits. The digit count is checked before any BigInt work, so
+ * neither a long literal nor a large exponent costs more than `precision`
+ * allows.
  */
-export function decimalTextToUnscaled(text: string, scale: number): bigint {
+export function decimalTextToUnscaled(
+  text: string,
+  scale: number,
+  precision: number = MAX_PRECISION[256],
+): bigint {
+  if (
+    !Number.isInteger(precision) ||
+    precision < 1 ||
+    precision > MAX_PRECISION[256]
+  ) {
+    throw new Error(`Invalid decimal precision: ${precision}`);
+  }
   const match = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(
     text.trim(),
   );
@@ -105,24 +165,29 @@ export function decimalTextToUnscaled(text: string, scale: number): bigint {
     throw new Error(`Invalid decimal value: ${text}`);
   }
   const negative = match[1] === '-';
-  const intPart = match[2];
   const fracPart = match[3] ?? '';
+  const allDigits = match[2] + fracPart;
+  const start = leadingZeros(allDigits);
+  if (start === allDigits.length) return ZERO;
+  const zerosAfter = trailingZeros(allDigits);
+  // The significant digits: no leading zeros, and a non-zero last digit.
+  const significant = allDigits.slice(start, allDigits.length - zerosAfter);
   const exponent = match[4] ? Number(match[4]) : 0;
-  const digits = BigInt((intPart + fracPart).replace(/^0+(?=\d)/, '') || '0');
-  // value = digits * 10^(exponent - fracPart.length); unscaled = value * 10^scale
-  const shift = exponent - fracPart.length + scale;
-  let unscaled: bigint;
-  if (shift >= 0) {
-    unscaled = digits * pow10(shift);
-  } else {
-    const divisor = pow10(-shift);
-    if (digits % divisor !== ZERO) {
-      throw new Error(
-        `Decimal value ${text} has more than ${scale} fractional digits`,
-      );
-    }
-    unscaled = digits / divisor;
+  // value = significant * 10^(exponent - fracPart.length + zerosAfter);
+  // unscaled = value * 10^scale = significant * 10^shift
+  const shift = exponent - fracPart.length + zerosAfter + scale;
+  if (shift < 0) {
+    // The last significant digit is non-zero, so 10^-shift cannot divide it.
+    throw new Error(
+      `Decimal value ${text} has more than ${scale} fractional digits`,
+    );
   }
+  if (significant.length + shift > precision) {
+    throw new Error(
+      `Decimal value ${text} does not fit Decimal(${precision}, ${scale})`,
+    );
+  }
+  const unscaled = BigInt(significant) * pow10(shift);
   return negative ? -unscaled : unscaled;
 }
 
@@ -179,8 +244,8 @@ function normalizedLiteral(literal: string): { text: string; digits: number } {
   const negative = literal.startsWith('-');
   const unsigned = negative ? literal.slice(1) : literal;
   const [intRaw, fracRaw = ''] = unsigned.split('.');
-  const int = intRaw.replace(/^0+(?=\d)/, '');
-  const frac = fracRaw.replace(/0+$/, '');
+  const int = intRaw.slice(Math.min(leadingZeros(intRaw), intRaw.length - 1));
+  const frac = fracRaw.slice(0, fracRaw.length - trailingZeros(fracRaw));
   const digits = (int === '0' ? '' : int).length + frac.length;
   return {
     text: (negative ? '-' : '') + int + (frac ? '.' + frac : ''),
@@ -230,12 +295,5 @@ export function decimalCellToUnscaled(
   } else {
     throw new Error(`Invalid decimal value: ${String(value)}`);
   }
-  const unscaled = decimalTextToUnscaled(text, spec.scale);
-  const bound = pow10(spec.precision);
-  if (unscaled >= bound || unscaled <= -bound) {
-    throw new Error(
-      `Decimal value ${text} does not fit Decimal(${spec.precision}, ${spec.scale})`,
-    );
-  }
-  return unscaled;
+  return decimalTextToUnscaled(text, spec.scale, spec.precision);
 }

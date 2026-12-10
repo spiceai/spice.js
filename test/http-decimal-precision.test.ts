@@ -12,6 +12,7 @@ import { SpiceClient } from '../src/index.browser';
 import { parseJsonLossless } from '../src/json-lossless';
 import {
   NumericLiteral,
+  decimalCellToUnscaled,
   decimalSpecOf,
   decimalTextToUnscaled,
   isNumberExact,
@@ -108,6 +109,62 @@ describe('decimal helpers', () => {
     expect(isNumberExact('0.1234567890123456789')).toBe(false);
     expect(isNumberExact('1e300')).toBe(true);
   });
+
+  test('decimalSpecOf rejects a precision or scale outside Arrow limits', () => {
+    for (const declared of [
+      'Decimal128(39, 0)',
+      'Decimal128(300000000, 0)',
+      'Decimal256(77, 0)',
+      'Decimal128(0, 0)',
+      'Decimal128(10, 11)',
+      'Decimal128(10, -129)',
+      { Decimal128: [300000000, 0] },
+      { Decimal256: [10, 1000000000] },
+      { Decimal128: [10.5, 0] },
+      { Decimal128: ['10', 0] },
+    ]) {
+      expect(decimalSpecOf(declared)).toBeNull();
+    }
+    expect(decimalSpecOf('Decimal128(38, 38)')).toEqual({
+      bitWidth: 128,
+      precision: 38,
+      scale: 38,
+    });
+    expect(decimalSpecOf({ Decimal256: [76, -128] })).toEqual({
+      bitWidth: 256,
+      precision: 76,
+      scale: -128,
+    });
+  });
+
+  test('a huge exponent is refused before any BigInt work', () => {
+    const spec = decimalSpecOf('Decimal128(38, 0)')!;
+    const started = Date.now();
+    expect(() => decimalCellToUnscaled('1e100000000', spec)).toThrow(
+      /does not fit/,
+    );
+    expect(() => decimalCellToUnscaled('1e-100000000', spec)).toThrow(
+      /fractional/,
+    );
+    expect(() => decimalTextToUnscaled('1e100000000', 0)).toThrow(
+      /does not fit/,
+    );
+    expect(decimalCellToUnscaled('0e100000000', spec)).toBe(BigInt(0));
+    expect(decimalCellToUnscaled('120e-1', spec)).toBe(BigInt(12));
+    expect(decimalCellToUnscaled(BigInt('-99999999999999999999'), spec)).toBe(
+      BigInt('-99999999999999999999'),
+    );
+    // Computing 10^100000000 first took over 3 s for each of these.
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+
+  test('isNumberExact is linear on a long run of fractional zeros', () => {
+    const started = Date.now();
+    expect(isNumberExact('0.' + '0'.repeat(100000) + '1')).toBe(false);
+    expect(isNumberExact('1.' + '0'.repeat(100000))).toBe(true);
+    // The /0+$/ regex this replaced took over 5 s on the first literal.
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
 });
 
 describe.each([
@@ -116,6 +173,15 @@ describe.each([
 ])('parseJsonLossless keepInexactNumbers: %s', (_name, forceFallback) => {
   const parse = (text: string, keep = true) =>
     parseJsonLossless(text, 'bigint', forceFallback, keep);
+
+  test('parses a long run of fractional zeros in linear time', () => {
+    const literal = '0.' + '0'.repeat(100000) + '1';
+    const started = Date.now();
+    const [value] = parse(`[${literal}]`);
+    expect(value).toBeInstanceOf(NumericLiteral);
+    expect(value.literal).toBe(literal);
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
 
   test('keeps inexact decimal literals as their source text', () => {
     const [row] = parse(`[{"a":${AMT},"b":${BIG},"c":-${AMT},"n":[${AMT}]}]`);
@@ -262,6 +328,19 @@ describe('SpiceClient HTTP decimals', () => {
         new arrow.Decimal(2, 18, 128),
       ),
     });
+
+  test('sql() reads a decimal type beyond Arrow limits as numbers, without huge arithmetic', async () => {
+    body =
+      '{"row_count":2,"schema":{"fields":[{"name":"d","data_type":"Decimal128(100000000, 0)",' +
+      '"nullable":true}]},"data":[{"d":1},{"d":2.5}]}';
+    const started = Date.now();
+    const table = await new SpiceClient({ httpUrl: 'http://localhost:8090' }).sql(
+      'SELECT 1',
+    );
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(table.schema.fields[0].type.toString()).toBe('Float64');
+    expect(table.toArray().map((row: any) => row.d)).toEqual([1, 2.5]);
+  });
 
   test('requests the SQL v1 JSON format so the result carries its schema', async () => {
     await new SpiceClient({ httpUrl: 'http://localhost:8090' }).sql('SELECT 1');
