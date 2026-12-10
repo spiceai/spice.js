@@ -3,7 +3,7 @@
  */
 
 import { Table, tableFromIPC } from 'apache-arrow';
-import type { PlatformAdapter } from './platform/types';
+import type { HttpTlsFiles, PlatformAdapter } from './platform/types';
 import { FlightData, FlightStatus, getIpcMessage } from './flight';
 import {
   type SpiceClientConfig,
@@ -536,6 +536,9 @@ export class SpiceClient {
   private _tlsClientCertFile?: string;
   private _tlsClientKeyFile?: string;
   private _tlsRootCertFile?: string;
+  private _flightFlowControlWindow?: number;
+  private _flightChannelOptions?: { [key: string]: string | number };
+  private _httpTls?: HttpTlsFiles;
   private _maxRetries: number;
   private _customHeaders?: { [key: string]: string };
   private _platform: PlatformAdapter;
@@ -698,6 +701,8 @@ export class SpiceClient {
         tlsClientCertFile,
         tlsClientKeyFile,
         tlsRootCertFile,
+        flightFlowControlWindow,
+        flightChannelOptions,
       } = params;
 
       // Initialize logger (default: enabled)
@@ -766,6 +771,15 @@ export class SpiceClient {
       this._tlsClientCertFile = tlsClientCertFile;
       this._tlsClientKeyFile = tlsClientKeyFile;
       this._tlsRootCertFile = tlsRootCertFile;
+      this._flightFlowControlWindow = flightFlowControlWindow;
+      this._flightChannelOptions = flightChannelOptions;
+      if (tlsRootCertFile || tlsClientCertFile || tlsClientKeyFile) {
+        this._httpTls = {
+          rootCertFile: tlsRootCertFile,
+          clientCertFile: tlsClientCertFile,
+          clientKeyFile: tlsClientKeyFile,
+        };
+      }
     }
 
     // Determine if this is Spice Cloud endpoint (compute once)
@@ -788,6 +802,10 @@ export class SpiceClient {
         this._tlsClientCertFile,
         this._tlsClientKeyFile,
         this._tlsRootCertFile,
+        {
+          flowControlWindow: this._flightFlowControlWindow,
+          channelOptions: this._flightChannelOptions,
+        },
       );
     }
 
@@ -1154,10 +1172,10 @@ export class SpiceClient {
 
     const httpParameters = this.convertParametersForHttp(parameters);
 
-    // The JSON envelope ({sql, parameters}) is only understood by the OSS
-    // runtime, and only when Content-Type is exactly application/json.
-    // Spice Cloud parses every request body as raw SQL, so queries without
-    // parameters are sent as plain text — the format every endpoint accepts.
+    // Parameterless queries are sent as raw SQL text — the format every
+    // endpoint accepts. Parameterized queries use the JSON envelope
+    // ({sql, parameters}) with Content-Type application/json, which both
+    // the OSS runtime and Spice Cloud bind correctly.
     const hasHttpParameters = Array.isArray(httpParameters)
       ? httpParameters.length > 0
       : Object.keys(httpParameters).length > 0;
@@ -1167,10 +1185,6 @@ export class SpiceClient {
     if (!hasHttpParameters) {
       requestBody = queryText;
       contentType = 'text/plain';
-    } else if (this._isSpiceCloud) {
-      throw new Error(
-        'Parameterized queries over HTTP are not supported by Spice Cloud. Use Arrow Flight (gRPC) for parameterized queries.',
-      );
     } else {
       requestBody = stringifyWithBigInt({
         sql: queryText,
@@ -2326,6 +2340,7 @@ export class SpiceClient {
       const response = await this._platform.fetch(url, {
         method: 'GET',
         headers,
+        tls: this._httpTls,
       });
 
       if (!response.ok) {
@@ -2381,6 +2396,7 @@ export class SpiceClient {
         headers,
         body,
         signal,
+        tls: this._httpTls,
       });
     } catch (error) {
       // node-fetch discards the reason and always raises its own AbortError,

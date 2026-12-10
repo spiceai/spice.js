@@ -99,15 +99,23 @@ describe('gRPC to HTTP fallback', () => {
     expect(options.headers['X-Request-Id']).toBe('abc-123');
   });
 
-  test('rejects parameterized HTTP fallback against Spice Cloud', async () => {
+  test('falls back to HTTP with the JSON envelope against Spice Cloud', async () => {
     const client = makeClient({ httpUrl: 'https://data.spiceai.io' });
 
-    await expect(
-      client.sql('SELECT $1 as answer', { parameters: [42] }),
-    ).rejects.toThrow(
-      'Parameterized queries over HTTP are not supported by Spice Cloud',
+    await client.sql('SELECT $1 as answer', { parameters: [42] });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, options] = fetchMock.mock.calls[0];
+    expect(url).toBe('https://data.spiceai.io/v1/sql');
+    expect(options.method).toBe('POST');
+    expect(options.headers['Content-Type']).toBe('application/json');
+    expect(options.headers['Accept']).toBe(
+      'application/vnd.spiceai.sql.v1+json',
     );
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(JSON.parse(options.body)).toEqual({
+      sql: 'SELECT $1 as answer',
+      parameters: [42],
+    });
   });
 
   test.each([
