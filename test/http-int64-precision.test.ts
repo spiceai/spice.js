@@ -4,6 +4,7 @@
  * path parses losslessly and types such columns Int64/UInt64, matching Flight.
  */
 
+import { EventEmitter } from 'events';
 import * as arrow from 'apache-arrow';
 import { SpiceClient } from '../src/index.browser';
 import { parseJsonLossless } from '../src/json-lossless';
@@ -582,6 +583,102 @@ describe('declared types survive lossless HTTP decoding', () => {
     expect(rows[0].s.x).toBe(9007199254740992);
     expect(rows[0].s.y).toBe(12345678901234567);
   });
+
+  test.each([
+    ['Float64', '[9007199254740992,null,1.5]', [9007199254740992, null, 1.5]],
+    ['Int32', '[7,null,-3]', [7, null, -3]],
+    ['Int64', '[5,null,9007199254740991]', [5, null, 9007199254740991]],
+    ['Decimal128(38, 2)', '[12.34,null,5]', [12.34, null, 5]],
+  ])(
+    'sqlJson() Flight fallback keeps nulls in a List<%s>, like direct HTTP',
+    async (itemType, cell, expected) => {
+      body =
+        '{"row_count":1,"schema":{"fields":[{"name":"l","data_type":{"List":' +
+        `{"name":"item","data_type":"${itemType}","nullable":true,` +
+        '"dict_id":0,"dict_is_ordered":false,"metadata":{}}},"nullable":true}]},' +
+        `"data":[{"l":${cell}}]}`;
+      const direct = await new SpiceClient({
+        httpUrl: 'http://localhost:8090',
+      }).sqlJson('SELECT 1');
+      expect(direct.data[0].l).toEqual(expected);
+      const fallback = await fallbackClient().sqlJson('SELECT 1');
+      expect(fallback.data[0].l).toEqual(expected);
+    },
+  );
+
+  // Splits an Arrow IPC stream into the FlightData messages a DoGet emits.
+  const flightDataOf = (table: arrow.Table) => {
+    const bytes = arrow.tableToIPC(table, 'stream');
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const messages: { dataHeader: Buffer; dataBody: Buffer }[] = [];
+    let offset = 0;
+    for (;;) {
+      let length = view.getInt32(offset, true);
+      offset += 4;
+      if (length === -1) {
+        length = view.getInt32(offset, true);
+        offset += 4;
+      }
+      if (length === 0) {
+        return messages;
+      }
+      const header = bytes.subarray(offset, offset + length);
+      offset += length;
+      const bodyLength = Number(arrow.Message.decode(header).bodyLength);
+      messages.push({
+        dataHeader: Buffer.from(header),
+        dataBody: Buffer.from(bytes.subarray(offset, offset + bodyLength)),
+      });
+      offset += bodyLength;
+    }
+  };
+  const flightClient = (table: arrow.Table) => {
+    const client = new SpiceClient({
+      httpUrl: 'http://localhost:8090',
+      logging: false,
+    });
+    client.setMaxRetries(0);
+    (client as any)._grpcClient = {
+      ensureInitialized: jest.fn().mockResolvedValue(true),
+      executeQuery: jest.fn().mockImplementation(async () => {
+        const stream = new EventEmitter();
+        setImmediate(() => {
+          for (const message of flightDataOf(table)) {
+            stream.emit('data', message);
+          }
+          stream.emit('status', {});
+        });
+        return stream;
+      }),
+    };
+    return client;
+  };
+
+  test.each([
+    ['Float64', new arrow.Float64(), [1.5, null, 2.5]],
+    ['Int32', new arrow.Int32(), [7, null, -3]],
+    ['Int64', new arrow.Int64(), [BigInt(5), null, BigInt(-3)]],
+  ] as [string, arrow.DataType, unknown[]][])(
+    'Arrow Flight sql().toArray() and sqlJson() keep nulls in a List<%s>',
+    async (_name, itemType, values) => {
+      const table = new arrow.Table({
+        l: arrow.vectorFromArray(
+          [values],
+          new arrow.List(new arrow.Field('item', itemType, true)),
+        ),
+      });
+      const result = await flightClient(table).sql('SELECT 1');
+      // The mock went through the Flight decoder, not the HTTP path.
+      expect((result as any)._originalSchema).toBeUndefined();
+      expect(Array.from(result.get(0)!.l)).toEqual(values);
+      expect(Array.from((result.toArray()[0] as any).l)).toEqual(values);
+
+      const json = await flightClient(table).sqlJson('SELECT 1');
+      expect(Array.from(json.data[0].l)).toEqual(
+        values.map((v) => (typeof v === 'bigint' ? Number(v) : v)),
+      );
+    },
+  );
 
   test('jsonToArrowTable still uses JSON text when a nested leaf is a real unsafe integer', () => {
     const table = jsonToArrowTable(

@@ -231,8 +231,10 @@ function convertArrowValue(value: any, field?: any): any {
     typeof value.length === 'number' &&
     typeof value.get === 'function'
   ) {
-    // Convert Arrow Vector to JavaScript array
-    const arr = value.toArray();
+    // Convert Arrow Vector to JavaScript array. Iterate it rather than call
+    // toArray(): for numeric children toArray() returns the raw value
+    // buffer, which ignores the null bitmap (a null element would read as 0).
+    const arr = Array.from(value as Iterable<unknown>);
     // Pass field.type.children[0] for list element types
     const childField = field?.type?.children?.[0];
     return arr.map((item: any) => convertArrowValue(item, childField));
@@ -1771,8 +1773,11 @@ export class SpiceClient {
               field.type.children.length > 0
             ) {
               const childField = field.type.children[0];
+              // Iterate the Vector, not toArray(): for numeric children
+              // toArray() returns the raw value buffer, which ignores the
+              // null bitmap (a null element would read as 0).
               const items: any[] = isListVector
-                ? Array.from(value.toArray())
+                ? Array.from(value)
                 : (value as any[]);
               return items.map((item) => convertValue(item, childField));
             }
