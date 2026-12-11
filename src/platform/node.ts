@@ -5,7 +5,8 @@
 import * as fs from 'fs';
 import * as https from 'https';
 import os from 'os';
-import { Agent } from 'undici';
+import { Agent, Dispatcher1Wrapper } from 'undici';
+import type { Dispatcher } from 'undici';
 import type {
   PlatformAdapter,
   FetchOptions,
@@ -30,7 +31,20 @@ export const NODE_FETCH_DISPATCHER_OPTIONS = {
   keepAliveMaxTimeout: 600_000,
 } as const;
 
-const fetchDispatcher = new Agent(NODE_FETCH_DISPATCHER_OPTIONS);
+/**
+ * Global fetch runs on the Undici bundled with Node (6.x in Node 22, 7.x in
+ * Node 24), which drives its dispatcher through the legacy handler contract;
+ * an Agent from Undici 8 accepts only the new one and rejects every request
+ * with "invalid onRequestStart method". Dispatcher1Wrapper is Undici's bridge
+ * between the two, and passes new-contract handlers (Node 26) straight through.
+ */
+function forGlobalFetch(agent: Agent): Dispatcher {
+  return new Dispatcher1Wrapper(agent);
+}
+
+const fetchDispatcher = forGlobalFetch(
+  new Agent(NODE_FETCH_DISPATCHER_OPTIONS),
+);
 
 /**
  * Prefer the runtime's built-in fetch (Node 18+). node-fetch 2.x raises false
@@ -42,13 +56,13 @@ export function hasGlobalFetch(): boolean {
   return typeof (globalThis as any).fetch === 'function';
 }
 
-/** Test helper: the Undici Agent passed as `dispatcher` to global fetch. */
-export function getNodeFetchDispatcher(): Agent {
+/** Test helper: the dispatcher passed to global fetch, wrapping the Undici Agent. */
+export function getNodeFetchDispatcher(): Dispatcher {
   return fetchDispatcher;
 }
 
 interface HttpTransport {
-  dispatcher: Agent;
+  dispatcher: Dispatcher;
   httpsAgent: https.Agent;
 }
 
@@ -78,10 +92,12 @@ function transportFor(tls?: HttpTlsFiles): HttpTransport {
       key: tls.clientKeyFile ? fs.readFileSync(tls.clientKeyFile) : undefined,
     };
     transport = {
-      dispatcher: new Agent({
-        ...NODE_FETCH_DISPATCHER_OPTIONS,
-        connect: options,
-      }),
+      dispatcher: forGlobalFetch(
+        new Agent({
+          ...NODE_FETCH_DISPATCHER_OPTIONS,
+          connect: options,
+        }),
+      ),
       httpsAgent: new https.Agent({ keepAlive: true, ...options }),
     };
     tlsTransports.set(tls, transport);

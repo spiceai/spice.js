@@ -209,8 +209,8 @@ describe('Browser SpiceClient', () => {
             // Plain queries use raw SQL text — the format every endpoint
             // accepts, including Spice Cloud
             'Content-Type': 'text/plain',
-            // Local OSS runtime uses application/json
-            Accept: 'application/json',
+            // SQL v1 JSON on every endpoint: the result carries its schema
+            Accept: 'application/vnd.spiceai.sql.v1+json',
           }),
           body: 'SELECT * FROM test_table',
         }),
@@ -247,9 +247,54 @@ describe('Browser SpiceClient', () => {
           method: 'POST',
           headers: expect.objectContaining({
             // Parameterized queries use the JSON envelope understood by the
-            // OSS runtime
+            // OSS runtime and Spice Cloud
             'Content-Type': 'application/json',
-            Accept: 'application/json',
+            Accept: 'application/vnd.spiceai.sql.v1+json',
+          }),
+          body: JSON.stringify({
+            sql: 'SELECT * FROM test_table WHERE id = $1',
+            parameters: [1],
+          }),
+        }),
+      );
+    });
+
+    test('should execute parameterized SQL query via HTTP against Spice Cloud', async () => {
+      const cloudClient = new SpiceClient({
+        apiKey: 'test-key',
+        httpUrl: 'https://data.spiceai.io',
+      });
+
+      const mockResponse = {
+        schema: [{ name: 'id', data_type: 'Int32' }],
+        data: [[1]],
+      };
+
+      (global.fetch as jest.Mock).mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: {
+          get: jest.fn().mockReturnValue('application/vnd.spiceai.sql.v1+json'),
+        },
+        text: jest.fn().mockResolvedValue(JSON.stringify(mockResponse)),
+        json: jest.fn().mockResolvedValue(mockResponse),
+      });
+
+      const result = await cloudClient.sql(
+        'SELECT * FROM test_table WHERE id = $1',
+        {
+          parameters: [1],
+        },
+      );
+
+      expect(result).toBeDefined();
+      expect(global.fetch).toHaveBeenCalledWith(
+        'https://data.spiceai.io/v1/sql',
+        expect.objectContaining({
+          method: 'POST',
+          headers: expect.objectContaining({
+            'Content-Type': 'application/json',
+            Accept: 'application/vnd.spiceai.sql.v1+json',
           }),
           body: JSON.stringify({
             sql: 'SELECT * FROM test_table WHERE id = $1',
