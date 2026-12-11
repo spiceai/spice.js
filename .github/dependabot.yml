@@ -21,6 +21,14 @@ updates:
         update-types:
           - 'minor'
           - 'patch'
+    ignore:
+      # TypeScript 7 drops the JavaScript compiler API that ts-jest (peer
+      # typescript <7) and typescript-eslint (peer typescript <6.1.0) need; see
+      # typescript-eslint/typescript-eslint#10940. Remove this once both
+      # support it.
+      - dependency-name: 'typescript'
+        versions:
+          - '>=7'
 
   # Bumps actions and regenerates their .github/workflows/actions.lock entries.
   - package-ecosystem: 'github-actions'
