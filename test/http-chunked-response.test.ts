@@ -11,7 +11,7 @@
  */
 import * as http from 'http';
 import { AddressInfo } from 'net';
-import { Agent } from 'undici';
+import { Agent, Dispatcher1Wrapper } from 'undici';
 
 jest.mock('node-fetch', () => {
   throw new Error('node-fetch must not be loaded when global fetch exists');
@@ -67,7 +67,7 @@ describe('Node fetch Undici dispatcher timeouts', () => {
   it('disables undici headersTimeout and bodyTimeout (no implicit 300s limit)', () => {
     expect(NODE_FETCH_DISPATCHER_OPTIONS.headersTimeout).toBe(0);
     expect(NODE_FETCH_DISPATCHER_OPTIONS.bodyTimeout).toBe(0);
-    expect(getNodeFetchDispatcher()).toBeInstanceOf(Agent);
+    expect(getNodeFetchDispatcher()).toBeInstanceOf(Dispatcher1Wrapper);
   });
 
   it('passes the no-timeout dispatcher to global fetch', async () => {
@@ -87,7 +87,7 @@ describe('Node fetch Undici dispatcher timeouts', () => {
       });
       expect(fetchSpy).toHaveBeenCalled();
       const init = fetchSpy.mock.calls[0][1] as RequestInit & {
-        dispatcher?: Agent;
+        dispatcher?: unknown;
       };
       expect(init.dispatcher).toBe(getNodeFetchDispatcher());
     } finally {
@@ -118,13 +118,20 @@ describe('Node fetch Undici dispatcher timeouts', () => {
         headersTimeout: 500,
         bodyTimeout: 500,
       });
-      await expect(
-        fetch(url, {
-          method: 'POST',
-          body: 'SELECT 1',
-          dispatcher: shortTimeoutAgent,
-        } as RequestInit),
-      ).rejects.toThrow(/Headers Timeout|UND_ERR_HEADERS_TIMEOUT|fetch failed/i);
+      // Wrapped as the SDK wraps its own Agent, so the request reaches the
+      // Agent on every Node version; the cause must be the headers timeout,
+      // not any other fetch failure. Under Jest, Node 22 and 24's built-in
+      // fetch re-wraps the cause across realms and drops its `code`, so match
+      // the error name, which survives in the message.
+      const failure = await fetch(url, {
+        method: 'POST',
+        body: 'SELECT 1',
+        dispatcher: new Dispatcher1Wrapper(shortTimeoutAgent),
+      } as RequestInit).then(
+        () => undefined,
+        (err: { cause?: unknown }) => err,
+      );
+      expect(String(failure?.cause)).toMatch(/HeadersTimeoutError/);
       await shortTimeoutAgent.close();
 
       const client = new SpiceClient({
