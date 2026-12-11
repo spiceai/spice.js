@@ -112,6 +112,24 @@ const client = new SpiceClient({
 });
 ```
 
+#### 64-bit integers over HTTP
+
+Int64/UInt64 values outside JavaScript's safe integer range (±(2^53 - 1)) are returned exactly on every transport, including `httpOnly` mode and the HTTP fallback:
+
+- `sql()` returns them as `bigint` in an `Int64` (or `Uint64`) column, as Arrow Flight does. Over HTTP, a column is typed `Int64` only when it holds such a value; integer columns that fit the safe range keep their previous `Float64`/`number` type. A List or Struct value holding such an integer is returned as exact JSON text.
+- `sqlJson()` returns them as exact decimal strings (for example `"9007199254740993"`); safe-range integers stay `number`s.
+
+Columns the server declares as Int8/Int16/Int32 or UInt8/UInt16/UInt32 are typed that way over HTTP (as on Arrow Flight) instead of `Float64`; their values stay `number`s.
+
+#### Decimals over HTTP
+
+Decimal128/Decimal256 values are exact on every transport. The HTTP path requests the SQL v1 JSON format (which carries the result schema) and decodes decimal columns without going through a double:
+
+- `sql()` returns a `Decimal` column with the declared precision and scale, holding the same unscaled integers Arrow Flight returns (for example `999999999999999999` for `9999999999999999.99` in a `Decimal(18, 2)` column). Apply the column's `type.scale` to format them.
+- `sqlJson()` returns a `number` when a double holds the value exactly (`12.34`) and the exact decimal text otherwise (`"9999999999999999.99"`, `"9999999999999999999999999999.9999999999"`).
+- `toArray()` on a `sql()` result follows the same rule as `sqlJson()`, over HTTP and Arrow Flight alike: decimals that a double cannot hold are exact text instead of a rounded `number`.
+- Decimals nested inside a List or Struct value are still returned as `number`s.
+
 ### Cancelling a query
 
 Pass an `AbortSignal` to cancel a query. Over HTTP the request is aborted; over
@@ -177,15 +195,15 @@ Version 3.0 represents a major evolution of the SDK with cross-platform support,
 
 ### Quick Start: Code Changes Required
 
-**Minimum Node.js Version: 20+**
+**Minimum Node.js Version: 22.19+**
 
 ```bash
 # Check your Node.js version
 node --version
 
 # Upgrade if needed (using nvm)
-nvm install 20
-nvm use 20
+nvm install 22
+nvm use 22
 ```
 
 **If upgrading from v1.x: Update parameter names from snake_case to camelCase**
@@ -243,15 +261,15 @@ npm install @spiceai/spice@latest
 #### 1. Minimum Node.js Version
 
 **v2.x**: Node.js 18+  
-**v3.x**: Node.js 20+
+**v3.x**: Node.js 20+ through v3.3.0; Node.js 22.19+ after v3.3.0, which Undici 8 requires
 
 ```bash
 # Check your Node.js version
 node --version
 
 # Upgrade if needed
-nvm install 20
-nvm use 20
+nvm install 22
+nvm use 22
 ```
 
 #### 2. Package Structure (v3.0.2)
@@ -415,7 +433,7 @@ console.table(result.toArray());
 
 **Required:**
 
-- [ ] Verify Node.js version is 20 or higher
+- [ ] Verify Node.js version is 22.19 or higher
 - [ ] Update to v3: `npm install @spiceai/spice@latest`
 - [ ] Test your application
 
@@ -462,7 +480,7 @@ pnpm add @spiceai/spice@latest
 
 **Cannot find module '@spiceai/spice'**
 
-- Ensure Node.js 20+ is installed
+- Ensure Node.js 22.19+ is installed
 - Delete `node_modules` and reinstall: `rm -rf node_modules package-lock.json && npm install`
 
 **Flight proto file not found in serverless environments**
@@ -524,7 +542,7 @@ The response includes:
 
 - `row_count`: Number of rows returned
 - `schema`: Schema information with field names and types
-- `data`: Array of row objects
+- `data`: Array of row objects (integers outside ±(2^53 - 1) and decimals a double cannot hold are exact strings)
 - `execution_time_ms`: Query execution time in milliseconds
 
 #### Custom Headers
