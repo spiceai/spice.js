@@ -3,7 +3,7 @@
   "description": "JS + TS SDK for spice.ai",
   "version": "3.3.0",
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.19.0"
   },
   "main": "dist/node/index.node.js",
   "types": "dist/node/index.node.d.ts",
