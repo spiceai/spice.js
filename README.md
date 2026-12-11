@@ -100,6 +100,36 @@ The SDK handles all protocol negotiation automatically - you just write standard
 The Flight client accepts messages of up to 100 MiB, the same limit the runtime applies to messages it receives.
 The runtime sends each record batch as one message, so a batch of wide rows (nested columns, long strings) can be larger than gRPC's default of 4 MiB.
 
+On Node.js, the Flight client opens each channel with a 16 MiB HTTP/2 flow-control window.
+gRPC's default window is 64 KiB, which on a high-latency link (for example, to Spice Cloud) limits a streamed result to about 64 KiB per round trip.
+Set `flightFlowControlWindow` to change the window, or pass other `@grpc/grpc-js` channel options with `flightChannelOptions`; these override the client's defaults:
+
+```js
+const client = new SpiceClient({
+  apiKey: 'API_KEY',
+  flightFlowControlWindow: 32 * 1024 * 1024, // bytes, 65535 to 2147483647 (default 16 MiB)
+  flightChannelOptions: { 'grpc.keepalive_time_ms': 30000 },
+});
+```
+
+#### 64-bit integers over HTTP
+
+Int64/UInt64 values outside JavaScript's safe integer range (±(2^53 - 1)) are returned exactly on every transport, including `httpOnly` mode and the HTTP fallback:
+
+- `sql()` returns them as `bigint` in an `Int64` (or `Uint64`) column, as Arrow Flight does. Over HTTP, a column is typed `Int64` only when it holds such a value; integer columns that fit the safe range keep their previous `Float64`/`number` type. A List or Struct value holding such an integer is returned as exact JSON text.
+- `sqlJson()` returns them as exact decimal strings (for example `"9007199254740993"`); safe-range integers stay `number`s.
+
+Columns the server declares as Int8/Int16/Int32 or UInt8/UInt16/UInt32 are typed that way over HTTP (as on Arrow Flight) instead of `Float64`; their values stay `number`s.
+
+#### Decimals over HTTP
+
+Decimal128/Decimal256 values are exact on every transport. The HTTP path requests the SQL v1 JSON format (which carries the result schema) and decodes decimal columns without going through a double:
+
+- `sql()` returns a `Decimal` column with the declared precision and scale, holding the same unscaled integers Arrow Flight returns (for example `999999999999999999` for `9999999999999999.99` in a `Decimal(18, 2)` column). Apply the column's `type.scale` to format them.
+- `sqlJson()` returns a `number` when a double holds the value exactly (`12.34`) and the exact decimal text otherwise (`"9999999999999999.99"`, `"9999999999999999999999999999.9999999999"`).
+- `toArray()` on a `sql()` result follows the same rule as `sqlJson()`, over HTTP and Arrow Flight alike: decimals that a double cannot hold are exact text instead of a rounded `number`.
+- Decimals nested inside a List or Struct value are still returned as `number`s.
+
 ### Cancelling a query
 
 Pass an `AbortSignal` to cancel a query. Over HTTP the request is aborted; over
@@ -512,7 +542,7 @@ The response includes:
 
 - `row_count`: Number of rows returned
 - `schema`: Schema information with field names and types
-- `data`: Array of row objects
+- `data`: Array of row objects (integers outside ±(2^53 - 1) and decimals a double cannot hold are exact strings)
 - `execution_time_ms`: Query execution time in milliseconds
 
 #### Custom Headers

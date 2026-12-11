@@ -2,7 +2,7 @@
  * Common SpiceClient implementation supporting both Node.js and Browser environments
  */
 
-import { Table, tableFromIPC } from 'apache-arrow';
+import { Table, Vector, tableFromIPC } from 'apache-arrow';
 import type { HttpTlsFiles, PlatformAdapter } from './platform/types';
 import { FlightData, FlightStatus, getIpcMessage } from './flight';
 import {
@@ -43,11 +43,22 @@ interface SubmitQueryResponse {
 import type { GrpcFlightClient } from './grpc/client.node';
 import {
   jsonToArrowTable,
+  planInt64Columns,
+  jsonTextColumnsOf,
+  jsonResponseFields,
+  normalizeUnsafeIntegers,
+  stringifyValue,
   convertToSqlV1Format,
   normalizeSchema,
   serializeArrowField,
 } from './arrow-utils';
 import { normalizeSearchResponse } from './search-utils';
+import { parseJsonLossless } from './json-lossless';
+import {
+  decimalJsValue,
+  unscaledToDecimalText,
+  wordsToUnscaled,
+} from './decimal';
 import { Logger } from './logger';
 import { Param } from './param';
 
@@ -220,8 +231,10 @@ function convertArrowValue(value: any, field?: any): any {
     typeof value.length === 'number' &&
     typeof value.get === 'function'
   ) {
-    // Convert Arrow Vector to JavaScript array
-    const arr = value.toArray();
+    // Convert Arrow Vector to JavaScript array. Iterate it rather than call
+    // toArray(): for numeric children toArray() returns the raw value
+    // buffer, which ignores the null bitmap (a null element would read as 0).
+    const arr = Array.from(value as Iterable<unknown>);
     // Pass field.type.children[0] for list element types
     const childField = field?.type?.children?.[0];
     return arr.map((item: any) => convertArrowValue(item, childField));
@@ -306,6 +319,16 @@ function describeMalformedConnection(entry: unknown): string | undefined {
     }
   }
   return undefined;
+}
+
+/**
+ * JSON-friendly value of an Arrow decimal: a number when a double holds it
+ * exactly, otherwise its exact decimal text (so digits are never rounded).
+ */
+function decimalToJsValue(value: any, scale: number): number | string {
+  return decimalJsValue(
+    unscaledToDecimalText(wordsToUnscaled(value as ArrayLike<number>), scale),
+  );
 }
 
 function wrapTableForDecimalConversion(table: Table): Table {
@@ -417,12 +440,10 @@ function wrapTableForDecimalConversion(table: Table): Table {
         ) {
           ensureConvertedRow();
           try {
-            const decimalStr = value.toString();
-            const scale = field.type.scale || 0;
-            convertedRow[field.name] =
-              scale > 0
-                ? parseFloat(decimalStr) / Math.pow(10, scale)
-                : parseFloat(decimalStr);
+            convertedRow[field.name] = decimalToJsValue(
+              value,
+              field.type.scale || 0,
+            );
           } catch (error) {
             convertedRow[field.name] = value.toString();
           }
@@ -484,14 +505,16 @@ function wrapTableForDecimalConversion(table: Table): Table {
           // If value is a JSON string, parse it first, convert timestamps, then stringify back
           if (typeof value === 'string') {
             try {
-              const parsed = JSON.parse(value);
+              // Lossless parse/serialize: Int64 values kept as JSON text
+              // must not be rounded by this round trip.
+              const parsed = parseJsonLossless(value);
               const converted = convertTimestampsInValue(parsed, originalField);
               // Always update if we successfully parsed and converted
               const shouldUpdate =
-                JSON.stringify(converted) !== JSON.stringify(parsed);
+                stringifyValue(converted) !== stringifyValue(parsed);
               if (shouldUpdate) {
                 ensureConvertedRow();
-                convertedRow[field.name] = JSON.stringify(converted);
+                convertedRow[field.name] = stringifyValue(converted);
               }
             } catch (e) {
               // Not valid JSON, keep as-is
@@ -536,6 +559,8 @@ export class SpiceClient {
   private _tlsClientCertFile?: string;
   private _tlsClientKeyFile?: string;
   private _tlsRootCertFile?: string;
+  private _flightFlowControlWindow?: number;
+  private _flightChannelOptions?: { [key: string]: string | number };
   private _httpTls?: HttpTlsFiles;
   private _maxRetries: number;
   private _customHeaders?: { [key: string]: string };
@@ -699,6 +724,8 @@ export class SpiceClient {
         tlsClientCertFile,
         tlsClientKeyFile,
         tlsRootCertFile,
+        flightFlowControlWindow,
+        flightChannelOptions,
       } = params;
 
       // Initialize logger (default: enabled)
@@ -767,6 +794,8 @@ export class SpiceClient {
       this._tlsClientCertFile = tlsClientCertFile;
       this._tlsClientKeyFile = tlsClientKeyFile;
       this._tlsRootCertFile = tlsRootCertFile;
+      this._flightFlowControlWindow = flightFlowControlWindow;
+      this._flightChannelOptions = flightChannelOptions;
       if (tlsRootCertFile || tlsClientCertFile || tlsClientKeyFile) {
         this._httpTls = {
           rootCertFile: tlsRootCertFile,
@@ -796,6 +825,10 @@ export class SpiceClient {
         this._tlsClientCertFile,
         this._tlsClientKeyFile,
         this._tlsRootCertFile,
+        {
+          flowControlWindow: this._flightFlowControlWindow,
+          channelOptions: this._flightChannelOptions,
+        },
       );
     }
 
@@ -1155,17 +1188,18 @@ export class SpiceClient {
     headers?: { [key: string]: string },
     signal?: AbortSignal,
   ): Promise<Table> {
-    // Use appropriate Accept header based on endpoint (use cached value)
-    const acceptHeader = this._isSpiceCloud
-      ? 'application/vnd.spiceai.sql.v1+json' // data.spiceai.io returns schema with 'data' field
-      : 'application/json'; // OSS returns plain JSON array
+    // Ask for the SQL v1 JSON format on every endpoint: it carries the result
+    // schema, so decimal and integer columns keep their declared types. A
+    // runtime that does not honor the header answers with a plain JSON array,
+    // which is still parsed (with types inferred from the values).
+    const acceptHeader = 'application/vnd.spiceai.sql.v1+json';
 
     const httpParameters = this.convertParametersForHttp(parameters);
 
-    // The JSON envelope ({sql, parameters}) is only understood by the OSS
-    // runtime, and only when Content-Type is exactly application/json.
-    // Spice Cloud parses every request body as raw SQL, so queries without
-    // parameters are sent as plain text — the format every endpoint accepts.
+    // Parameterless queries are sent as raw SQL text — the format every
+    // endpoint accepts. Parameterized queries use the JSON envelope
+    // ({sql, parameters}) with Content-Type application/json, which both
+    // the OSS runtime and Spice Cloud bind correctly.
     const hasHttpParameters = Array.isArray(httpParameters)
       ? httpParameters.length > 0
       : Object.keys(httpParameters).length > 0;
@@ -1175,10 +1209,6 @@ export class SpiceClient {
     if (!hasHttpParameters) {
       requestBody = queryText;
       contentType = 'text/plain';
-    } else if (this._isSpiceCloud) {
-      throw new Error(
-        'Parameterized queries over HTTP are not supported by Spice Cloud. Use Arrow Flight (gRPC) for parameterized queries.',
-      );
     } else {
       requestBody = stringifyWithBigInt({
         sql: queryText,
@@ -1235,12 +1265,16 @@ export class SpiceClient {
     onData: ((data: Table) => void) | undefined,
     isSpiceAI: boolean,
   ): Table {
-    const allRows: any[] = [];
+    // The body is already buffered, so parse every chunk first: the column
+    // types (e.g. Int64 for integers outside ±(2^53-1)) are then decided once
+    // for the whole result, and every streamed chunk shares one schema.
+    const chunks: any[][] = [];
     let schema: any[] = [];
 
     for (const line of lines) {
       try {
-        const jsonData = JSON.parse(line);
+        // Lossless: Int64 values outside ±(2^53-1) stay exact (bigint).
+        const jsonData = parseJsonLossless(line, 'bigint', false, true);
         const sqlV1 = convertToSqlV1Format(jsonData, isSpiceAI);
 
         // Extract schema from first response
@@ -1248,17 +1282,8 @@ export class SpiceClient {
           schema = normalizeSchema(sqlV1.schema);
         }
 
-        // Accumulate rows
         if (sqlV1.data.length > 0) {
-          allRows.push(...sqlV1.data);
-
-          // Send partial results if callback provided
-          if (onData) {
-            const partialTable = wrapTableForDecimalConversion(
-              jsonToArrowTable(schema, sqlV1.data),
-            );
-            onData(partialTable);
-          }
+          chunks.push(sqlV1.data);
         }
       } catch (parseError) {
         this._logger.warn(
@@ -1267,7 +1292,23 @@ export class SpiceClient {
       }
     }
 
-    return wrapTableForDecimalConversion(jsonToArrowTable(schema, allRows));
+    const allRows = chunks.flat();
+    const int64Plan = planInt64Columns(schema, allRows);
+
+    // Send partial results if callback provided
+    if (onData) {
+      for (const rows of chunks) {
+        onData(
+          wrapTableForDecimalConversion(
+            jsonToArrowTable(schema, rows, int64Plan),
+          ),
+        );
+      }
+    }
+
+    return wrapTableForDecimalConversion(
+      jsonToArrowTable(schema, allRows, int64Plan),
+    );
   }
 
   private parseSingleResponse(
@@ -1276,7 +1317,8 @@ export class SpiceClient {
     isSpiceAI: boolean,
   ): Table {
     try {
-      const jsonData = JSON.parse(body);
+      // Lossless: Int64 values outside ±(2^53-1) stay exact (bigint).
+      const jsonData = parseJsonLossless(body, 'bigint', false, true);
       const sqlV1 = convertToSqlV1Format(jsonData, isSpiceAI);
       const schema = normalizeSchema(sqlV1.schema);
       const rows = sqlV1.data;
@@ -1347,21 +1389,18 @@ export class SpiceClient {
 
     const requestHeaders = options?.headers ?? headers;
 
-    return this._retry.retryWithExponentialBackoff<Table>(
-      () => {
-        // Checked per attempt: a retry scheduled before the abort must not
-        // start new work after it.
-        options?.signal?.throwIfAborted();
-        return this.doQueryRequest(
-          queryText,
-          options?.parameters,
-          callback,
-          requestHeaders,
-          options?.signal,
-        );
-      },
-      this._maxRetries,
-    );
+    return this._retry.retryWithExponentialBackoff<Table>(() => {
+      // Checked per attempt: a retry scheduled before the abort must not
+      // start new work after it.
+      options?.signal?.throwIfAborted();
+      return this.doQueryRequest(
+        queryText,
+        options?.parameters,
+        callback,
+        requestHeaders,
+        options?.signal,
+      );
+    }, this._maxRetries);
   }
 
   /**
@@ -1628,6 +1667,9 @@ export class SpiceClient {
       const allRows: any[] = [];
       let schema: any = null;
       let fields: any[] = [];
+      // From HTTP→Arrow tables (Flight→HTTP fallback); used to normalize
+      // restored JSON-text columns the same way direct HTTP sqlJson() does.
+      let originalSchema: any[] | undefined;
 
       await this.sql(
         queryText,
@@ -1635,12 +1677,15 @@ export class SpiceClient {
         (table) => {
           // Capture schema from first chunk
           if (!schema) {
+            // HTTP-fallback JSON-text columns advertise their declared
+            // List/Struct type again, matching the restored nested values.
             schema = {
-              fields: table.schema.fields.map((field) =>
-                serializeArrowField(field),
-              ),
+              fields: jsonResponseFields(table, serializeArrowField),
             };
             fields = table.schema.fields;
+          }
+          if (originalSchema === undefined && (table as any)._originalSchema) {
+            originalSchema = (table as any)._originalSchema;
           }
 
           // Helper function to recursively convert values, handling nested structures
@@ -1661,16 +1706,9 @@ export class SpiceClient {
               value.constructor?.name === 'DecimalBigNum'
             ) {
               try {
-                // Get the string representation and scale
-                const decimalStr = value.toString();
-                const scale = field.type.scale || 0;
-
-                // Apply the scale to get the actual decimal value
-                if (scale > 0) {
-                  const scaled = parseFloat(decimalStr) / Math.pow(10, scale);
-                  return scaled;
-                }
-                return parseFloat(decimalStr);
+                // Apply the scale to get the actual decimal value (exact text
+                // when a double cannot hold it)
+                return decimalToJsValue(value, field.type.scale || 0);
               } catch (error) {
                 // If conversion fails, return as string
                 return value.toString();
@@ -1720,14 +1758,24 @@ export class SpiceClient {
               return value.toString();
             }
 
-            // Handle arrays (from List types) - recursively process elements
+            // Handle arrays (from List types) - recursively process elements.
+            // An unwrapped table (e.g. an HTTP fallback chunk) yields List
+            // cells as Arrow Vectors rather than arrays.
+            const isListVector =
+              value instanceof Vector && typeStr.startsWith('List');
             if (
-              Array.isArray(value) &&
+              (Array.isArray(value) || isListVector) &&
               field.type.children &&
               field.type.children.length > 0
             ) {
               const childField = field.type.children[0];
-              return value.map((item) => convertValue(item, childField));
+              // Iterate the Vector, not toArray(): for numeric children
+              // toArray() returns the raw value buffer, which ignores the
+              // null bitmap (a null element would read as 0).
+              const items: any[] = isListVector
+                ? Array.from(value)
+                : (value as any[]);
+              return items.map((item) => convertValue(item, childField));
             }
 
             // Handle objects (from Struct types) - recursively process fields
@@ -1751,6 +1799,9 @@ export class SpiceClient {
           // Use toArray() to properly convert Arrow values to JavaScript objects
           // This handles Decimal types and other special Arrow representations correctly
           const rows = table.toArray();
+          // Columns an HTTP fallback kept as exact JSON text: restore them
+          // (bigint leaves) then normalize with _originalSchema below.
+          const jsonTextColumns = jsonTextColumnsOf(table);
 
           // Optimize: Create a field map once per chunk instead of per row
           const fieldMap = new Map(fields.map((field) => [field.name, field]));
@@ -1762,7 +1813,20 @@ export class SpiceClient {
             for (const columnName in row) {
               if (Object.prototype.hasOwnProperty.call(row, columnName)) {
                 const field = fieldMap.get(columnName);
-                if (field) {
+                const raw = row[columnName];
+                if (
+                  jsonTextColumns.has(columnName) &&
+                  typeof raw === 'string'
+                ) {
+                  // Bigint first; normalizeUnsafeIntegers (below) applies the
+                  // table's original schema so Float/Decimal leaves stay numbers.
+                  convertedRow[columnName] = parseJsonLossless(
+                    raw,
+                    'bigint',
+                    false,
+                    true,
+                  );
+                } else if (field) {
                   convertedRow[columnName] = convertValue(
                     row[columnName],
                     field,
@@ -1780,11 +1844,19 @@ export class SpiceClient {
         headers,
       );
 
+      // HTTP-specific: only when the Flight→HTTP fallback left an
+      // _originalSchema (JSON-text restore may have bigints). True Flight
+      // rows must stay unchanged — convertUnsafeInteger copies every object,
+      // turning Binary Uint8Array into a numeric-keyed plain object.
+      const data = originalSchema
+        ? normalizeUnsafeIntegers(normalizeSchema(originalSchema), allRows)
+        : allRows;
+
       const executionTime = Date.now() - startTime;
       return {
-        row_count: allRows.length,
+        row_count: data.length,
         schema: schema || { fields: [] },
-        data: allRows,
+        data,
         execution_time_ms: executionTime,
       };
     } else {
@@ -1815,12 +1887,25 @@ export class SpiceClient {
         );
       }
 
-      const jsonData = await response.json();
+      // Integers outside ±(2^53-1) come back as exact decimal strings, the
+      // same values the Arrow Flight branch above returns.
+      const jsonData = parseJsonLossless(
+        await response.text(),
+        'bigint',
+        false,
+        true,
+      );
       const executionTime = Date.now() - startTime;
 
       // Process timestamps in the data to match sql() behavior
       const schema = jsonData.schema || { fields: [] };
-      const data = jsonData.data || jsonData.rows || []; // Find timestamp and date fields in the schema
+      // Declared Float/Decimal fields keep numbers; other unsafe integers
+      // become exact strings. normalizeSchema accepts {fields} and bare
+      // array schemas (incl. legacy type.name declarations).
+      const data = normalizeUnsafeIntegers(
+        normalizeSchema(schema),
+        jsonData.data || jsonData.rows || [],
+      ); // Find timestamp and date fields in the schema
       const timestampFields = (schema.fields || []).filter((f: any) => {
         const dataType = f.data_type;
         if (typeof dataType === 'string') {
@@ -2186,9 +2271,7 @@ export class SpiceClient {
    * @param queryId - The id of the query to cancel
    * @returns Promise resolving to the cancellation response
    */
-  async cancelActiveQuery(
-    queryId: string,
-  ): Promise<CancelActiveQueryResponse> {
+  async cancelActiveQuery(queryId: string): Promise<CancelActiveQueryResponse> {
     if (!this._httpUrl) {
       throw new Error('HTTP URL is required for cancelling a query');
     }
