@@ -11,6 +11,16 @@ updates:
       - '/test/apps/vercel-nextjs'
     schedule:
       interval: 'weekly'
+    # Minor and patch bumps arrive together in one PR. Each major bump keeps
+    # its own PR, because a major can need code changes or drop a supported
+    # Node.js version.
+    groups:
+      npm-minor-and-patch:
+        patterns:
+          - '*'
+        update-types:
+          - 'minor'
+          - 'patch'
 
   # Bumps actions and regenerates their .github/workflows/actions.lock entries.
   - package-ecosystem: 'github-actions'
