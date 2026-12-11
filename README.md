@@ -195,15 +195,15 @@ Version 3.0 represents a major evolution of the SDK with cross-platform support,
 
 ### Quick Start: Code Changes Required
 
-**Minimum Node.js Version: 20+**
+**Minimum Node.js Version: 22.19+**
 
 ```bash
 # Check your Node.js version
 node --version
 
 # Upgrade if needed (using nvm)
-nvm install 20
-nvm use 20
+nvm install 22
+nvm use 22
 ```
 
 **If upgrading from v1.x: Update parameter names from snake_case to camelCase**
@@ -261,15 +261,15 @@ npm install @spiceai/spice@latest
 #### 1. Minimum Node.js Version
 
 **v2.x**: Node.js 18+  
-**v3.x**: Node.js 20+
+**v3.x**: Node.js 20+ through v3.3.0; Node.js 22.19+ after v3.3.0, which Undici 8 requires
 
 ```bash
 # Check your Node.js version
 node --version
 
 # Upgrade if needed
-nvm install 20
-nvm use 20
+nvm install 22
+nvm use 22
 ```
 
 #### 2. Package Structure (v3.0.2)
@@ -433,7 +433,7 @@ console.table(result.toArray());
 
 **Required:**
 
-- [ ] Verify Node.js version is 20 or higher
+- [ ] Verify Node.js version is 22.19 or higher
 - [ ] Update to v3: `npm install @spiceai/spice@latest`
 - [ ] Test your application
 
@@ -480,7 +480,7 @@ pnpm add @spiceai/spice@latest
 
 **Cannot find module '@spiceai/spice'**
 
-- Ensure Node.js 20+ is installed
+- Ensure Node.js 22.19+ is installed
 - Delete `node_modules` and reinstall: `rm -rf node_modules package-lock.json && npm install`
 
 **Flight proto file not found in serverless environments**

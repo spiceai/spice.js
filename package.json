@@ -3,7 +3,7 @@
   "description": "JS + TS SDK for spice.ai",
   "version": "3.3.0",
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.19.0"
   },
   "main": "dist/node/index.node.js",
   "types": "dist/node/index.node.d.ts",
@@ -33,7 +33,7 @@
     "@types/node-fetch": "^2.6.12",
     "@types/retry": "^0.12.5",
     "apache-arrow": "21.2.0",
-    "undici": "^7.30.4"
+    "undici": "^8.13.1"
   },
   "optionalDependencies": {
     "@grpc/grpc-js": "^1.14.7",
