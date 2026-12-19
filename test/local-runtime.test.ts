@@ -368,14 +368,15 @@ describe('local', () => {
     });
 
     test('should throw error if flightOnly enabled but gRPC unavailable (simulated)', async () => {
-      // This test verifies the error path, though in this environment gRPC should work
-      // We're testing the logic is in place
-
-      // Create a client with an invalid endpoint to force gRPC failure
+      // Nothing listens on port 1, so the Flight call fails at once with
+      // UNAVAILABLE and needs no name resolution. Retries are off: their
+      // backoff (1 s + 1.5 s + 2.25 s) alone used most of the 5 s test timeout,
+      // and a slow resolver on macOS runners pushed it over.
       const invalidClient = new SpiceClient({
         flightOnly: true,
-        flightUrl: 'grpc://invalid-host:50051',
+        flightUrl: '127.0.0.1:1',
       });
+      invalidClient.setMaxRetries(0);
 
       // Query should fail with gRPC error (since flightOnly means no HTTP fallback)
       await expect(invalidClient.sql('SELECT 1')).rejects.toThrow(

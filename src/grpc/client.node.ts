@@ -147,7 +147,15 @@ const PACKAGE_PATH = __dirname.includes('.next')
       './node_modules/@spiceai/spice/dist/node/',
     )
   : path.join(__dirname, '..');
-const fullProtoPath = path.join(PACKAGE_PATH, PROTO_PATH);
+// The build copies the proto to dist/node/proto. Run from source (ts-jest,
+// ts-node), this module is in src/grpc and the proto is at the repository root;
+// without that second path every test file downloaded it from the network.
+const fullProtoPath =
+  [
+    path.join(PACKAGE_PATH, PROTO_PATH),
+    path.join(__dirname, '..', '..', PROTO_PATH),
+  ].find((candidate) => fs.existsSync(candidate)) ??
+  path.join(PACKAGE_PATH, PROTO_PATH);
 
 // In-memory proto content cache
 let protoContent: string | null = null;
