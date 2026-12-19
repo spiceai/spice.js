@@ -8,7 +8,7 @@
  */
 
 import { Table } from 'apache-arrow';
-import { jsonToArrowTable } from './arrow-utils';
+import { jsonToArrowTable, type JsonRow } from './arrow-utils';
 
 export type QueryStatus =
   | 'PENDING'
@@ -167,14 +167,15 @@ export class AsyncQuery {
       nullable: col.nullable,
     }));
 
-    const rows: unknown[] = [];
+    const rows: JsonRow[] = [];
     // queryResponse.result is the first chunk (0), already fetched by
     // getQuery() to save a round trip. Absent entirely means a genuinely
     // empty result (no chunks were ever written) rather than an error.
     let chunk: QueryResultChunk | undefined = queryResponse.result;
     while (chunk) {
       if (chunk.data_array) {
-        const chunkRows: unknown[] = chunk.data_array;
+        // Each element of data_array is one row: its column values in order.
+        const chunkRows = chunk.data_array as JsonRow[];
         rows.push(...chunkRows);
       }
       if (chunk.next_chunk_index === undefined) {

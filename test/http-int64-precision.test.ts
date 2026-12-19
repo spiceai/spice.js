@@ -10,6 +10,14 @@ import { SpiceClient } from '../src/index.browser';
 import { parseJsonLossless } from '../src/json-lossless';
 import { jsonToArrowTable, convertToSqlV1Format, normalizeUnsafeIntegers } from '../src/arrow-utils';
 
+/** parseJsonLossless for a body that must be a JSON array: its rows. */
+function parseArray(...args: Parameters<typeof parseJsonLossless>) {
+  const parsed = parseJsonLossless(...args);
+  if (!Array.isArray(parsed)) throw new TypeError('expected a JSON array');
+  return parsed;
+}
+
+
 const BODY =
   '[{"big":9007199254740993,"neg":-9007199254740995,"id17":12345678901234567,' +
   '"umax":18446744073709551615,"small":42,"f":1.5,"e":1e300,"s":"9007199254740993",' +
@@ -21,9 +29,11 @@ describe.each([
 ])('parseJsonLossless: %s', (_name, forceFallback) => {
   const parse = (text: string, mode: 'bigint' | 'string' = 'bigint') =>
     parseJsonLossless(text, mode, forceFallback);
+  const parseRows = (text: string, mode: 'bigint' | 'string' = 'bigint') =>
+    parseArray(text, mode, forceFallback);
 
   test('keeps unsafe integers exact as bigint, incl. negatives, UInt64 max, nested', () => {
-    const [row] = parse(BODY);
+    const [row] = parseRows(BODY);
     expect(row.big).toBe(BigInt('9007199254740993'));
     expect(row.neg).toBe(BigInt('-9007199254740995'));
     expect(row.id17).toBe(BigInt('12345678901234567'));
@@ -34,7 +44,7 @@ describe.each([
   });
 
   test('leaves safe integers, floats, exponents and strings unchanged', () => {
-    const [row] = parse(BODY);
+    const [row] = parseRows(BODY);
     expect(row.small).toBe(42);
     expect(row.f).toBe(1.5);
     expect(row.e).toBe(1e300);
@@ -46,7 +56,7 @@ describe.each([
   });
 
   test("'string' mode returns exact decimal strings", () => {
-    const [row] = parse(BODY, 'string');
+    const [row] = parseRows(BODY, 'string');
     expect(row.big).toBe('9007199254740993');
     expect(row.umax).toBe('18446744073709551615');
     expect(row.small).toBe(42);
@@ -70,7 +80,7 @@ describe.each([
       );
       expect(actual).toEqual(JSON.parse(JSON.stringify(expected)));
     }
-    expect(Object.is(parse('[-0,12345678901234567]')[0], -0)).toBe(true);
+    expect(Object.is(parseRows('[-0,12345678901234567]')[0], -0)).toBe(true);
     expect(
       Object.getPrototypeOf(
         parse('{"__proto__":{"x":1},"n":12345678901234567}'),
@@ -172,7 +182,7 @@ describe('jsonToArrowTable with lossless rows', () => {
         { name: 'f', data_type: 'Float64' },
         { name: 'd', data_type: 'Decimal128(38, 0)' },
       ],
-      parseJsonLossless(
+      parseArray(
         '[{"f":9007199254740992,"d":123456789012345678901234567890},{"f":1.5,"d":1}]',
       ),
     );
@@ -195,7 +205,7 @@ describe('jsonToArrowTable with lossless rows', () => {
     expect(t.get(1)!.x).toBe(BigInt('9007199254740993'));
     t = jsonToArrowTable(
       [{ name: 'x', data_type: 'BIGINT' }],
-      parseJsonLossless('[{"x":9007199254740993}]'),
+      parseArray('[{"x":9007199254740993}]'),
     );
     expect(t.get(0)!.x).toBe(BigInt('9007199254740993'));
     t = build('[{"x":-1},{"x":18446744073709551615}]');
@@ -216,7 +226,7 @@ describe('jsonToArrowTable with lossless rows', () => {
   test('a declared Int64 column of safe values is unchanged', () => {
     const table = jsonToArrowTable(
       [{ name: 'i', data_type: 'Int64' }],
-      parseJsonLossless('[{"i":1},{"i":2}]'),
+      parseArray('[{"i":1},{"i":2}]'),
     );
     expect(typeOf(table, 'i')).toBe('Float64');
   });
@@ -693,7 +703,7 @@ describe('declared types survive lossless HTTP decoding', () => {
           },
         },
       ],
-      parseJsonLossless('[{"s":{"f":9007199254740992,"i":9007199254740993}}]'),
+      parseArray('[{"s":{"f":9007199254740992,"i":9007199254740993}}]'),
     );
     expect(typeOfField(table, 's')).toBe('Utf8');
     expect(table.get(0)!.s).toContain('"i":9007199254740993');

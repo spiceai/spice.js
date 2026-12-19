@@ -81,7 +81,7 @@ export function parseJsonLossless(
   mode: UnsafeIntegerMode = 'bigint',
   forceFallback = false,
   keepInexactNumbers = false,
-): any {
+): unknown {
   const gate = keepInexactNumbers ? MAYBE_INEXACT_NUMBER : MAYBE_UNSAFE_INTEGER;
   if (!gate.test(text)) {
     return JSON.parse(text);

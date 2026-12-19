@@ -22,6 +22,14 @@ import {
 } from '../src/decimal';
 import { jsonToArrowTable } from '../src/arrow-utils';
 
+/** parseJsonLossless for a body that must be a JSON array: its rows. */
+function parseArray(...args: Parameters<typeof parseJsonLossless>) {
+  const parsed = parseJsonLossless(...args);
+  if (!Array.isArray(parsed)) throw new TypeError('expected a JSON array');
+  return parsed;
+}
+
+
 const AMT = '9999999999999999.99';
 const BIG = '9999999999999999999999999999.9999999999';
 const NEG_BIG = '-8100359419.7819528973';
@@ -171,20 +179,20 @@ describe.each([
   ['native reviver (or fallback when unsupported)', false],
   ['portable parser', true],
 ])('parseJsonLossless keepInexactNumbers: %s', (_name, forceFallback) => {
-  const parse = (text: string, keep = true) =>
-    parseJsonLossless(text, 'bigint', forceFallback, keep);
+  const parseRows = (text: string, keep = true) =>
+    parseArray(text, 'bigint', forceFallback, keep);
 
   test('parses a long run of fractional zeros in linear time', () => {
     const literal = '0.' + '0'.repeat(100000) + '1';
     const started = Date.now();
-    const [value] = parse(`[${literal}]`);
+    const [value] = parseRows(`[${literal}]`);
     expect(value).toBeInstanceOf(NumericLiteral);
     expect(value.literal).toBe(literal);
     expect(Date.now() - started).toBeLessThan(1000);
   });
 
   test('keeps inexact decimal literals as their source text', () => {
-    const [row] = parse(`[{"a":${AMT},"b":${BIG},"c":-${AMT},"n":[${AMT}]}]`);
+    const [row] = parseRows(`[{"a":${AMT},"b":${BIG},"c":-${AMT},"n":[${AMT}]}]`);
     expect(row.a).toBeInstanceOf(NumericLiteral);
     expect(row.a.literal).toBe(AMT);
     expect(row.b.literal).toBe(BIG);
@@ -193,7 +201,7 @@ describe.each([
   });
 
   test('leaves exact decimals, floats, safe integers and strings as numbers', () => {
-    const [row] = parse(
+    const [row] = parseRows(
       `[{"a":12.34,"b":0.0000000001,"c":2.5000000000,"d":10000000000000000.00,"e":0.30000000000000004,"f":42,"g":1e300,"s":"${AMT}"}]`,
     );
     expect(row).toEqual({
@@ -209,17 +217,17 @@ describe.each([
   });
 
   test('unsafe integers are still bigint', () => {
-    const [row] = parse('[{"u":9007199254740993}]');
+    const [row] = parseRows('[{"u":9007199254740993}]');
     expect(row.u).toBe(BigInt('9007199254740993'));
   });
 
   test('is opt-in: by default the literal parses to the same double as JSON.parse', () => {
-    const [row] = parse(`[{"a":${AMT}}]`, false);
+    const [row] = parseRows(`[{"a":${AMT}}]`, false);
     expect(row.a).toBe(JSON.parse(`[{"a":${AMT}}]`)[0].a);
   });
 
   test('a stray NumericLiteral behaves like the rounded number', () => {
-    const [row] = parse(`[{"a":${AMT}}]`);
+    const [row] = parseRows(`[{"a":${AMT}}]`);
     expect(Number(row.a)).toBe(10000000000000000);
     expect(JSON.stringify(row)).toBe('{"a":10000000000000000}');
   });
@@ -232,7 +240,7 @@ describe('jsonToArrowTable with declared decimals', () => {
   ];
 
   test('builds Decimal vectors with the declared precision and scale', () => {
-    const rows = parseJsonLossless(
+    const rows = parseArray(
       `[{"amt":${AMT},"big":${BIG}},{"amt":0.05,"big":null}]`,
       'bigint',
       false,
@@ -257,7 +265,7 @@ describe('jsonToArrowTable with declared decimals', () => {
     const text = unscaledToDecimalText(wide, 4);
     const table = jsonToArrowTable(
       [{ name: 'w', data_type: { Decimal256: [60, 4] } }],
-      parseJsonLossless(`[{"w":${text}}]`, 'bigint', false, true),
+      parseArray(`[{"w":${text}}]`, 'bigint', false, true),
     );
     expect(table.schema.fields[0].type.toString()).toBe('Decimal[60e+4]');
     expect(wordsToUnscaled(table.get(0)!.w as any)).toBe(wide);
