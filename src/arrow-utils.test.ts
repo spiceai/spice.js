@@ -1,11 +1,36 @@
 import { describe, it, expect } from '@jest/globals';
-import { Table } from 'apache-arrow';
+import {
+  Field,
+  Int64,
+  List,
+  Struct,
+  Table,
+  TimeUnit,
+  Timestamp,
+  Utf8,
+} from 'apache-arrow';
 import {
   inferDataType,
   convertToSqlV1Format,
   jsonToArrowTable,
   normalizeSchema,
+  serializeArrowField,
 } from './arrow-utils';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object';
+}
+
+/** The rows of a table, each as a record of its column values. */
+function rowsOf(table: Table): Record<string, unknown>[] {
+  const rows: unknown[] = table.toArray();
+  return rows.map((row) => {
+    if (!isRecord(row)) {
+      throw new Error(`Expected a row object, got ${String(row)}`);
+    }
+    return row;
+  });
+}
 
 describe('arrow-utils', () => {
   describe('inferDataType', () => {
@@ -150,7 +175,7 @@ describe('arrow-utils', () => {
       const result = convertToSqlV1Format(input);
 
       const fieldsByName = Object.fromEntries(
-        result.schema.fields.map((f: any) => [f.name, f]),
+        result.schema.fields.map((f) => [f.name, f] as const),
       );
 
       expect(fieldsByName.id.data_type).toBe('int64');
@@ -291,7 +316,7 @@ describe('arrow-utils', () => {
       expect(table.numRows).toBe(2);
       expect(table.numCols).toBe(2);
 
-      const result = table.toArray();
+      const result = rowsOf(table);
       expect(result[0].id).toBe(1);
       expect(result[0].name).toBe('Alice');
       expect(result[1].id).toBe(2);
@@ -313,7 +338,7 @@ describe('arrow-utils', () => {
       expect(table.numRows).toBe(2);
       expect(table.numCols).toBe(2);
 
-      const result = table.toArray();
+      const result = rowsOf(table);
       expect(result[0].id).toBe(1);
       expect(result[0].name).toBe('Alice');
       expect(result[1].id).toBe(2);
@@ -336,7 +361,7 @@ describe('arrow-utils', () => {
       expect(table.numRows).toBe(2);
       expect(table.numCols).toBe(4);
 
-      const result = table.toArray();
+      const result = rowsOf(table);
       expect(result[0].id).toBe(1);
       expect(result[0].price).toBeCloseTo(19.99, 2);
       expect(result[0].active).toBe(true);
@@ -354,7 +379,7 @@ describe('arrow-utils', () => {
       ];
       const table = jsonToArrowTable(schema, rows);
 
-      const result = table.toArray();
+      const result = rowsOf(table);
       expect(result[0].name).toBe('Alice');
       expect(result[1].name).toBeNull();
     });
@@ -365,7 +390,7 @@ describe('arrow-utils', () => {
       const table = jsonToArrowTable(schema, rows);
 
       expect(table.numRows).toBe(1);
-      const result = table.toArray();
+      const result = rowsOf(table);
       expect(result[0].id).toBe(42);
     });
 
@@ -382,7 +407,7 @@ describe('arrow-utils', () => {
       const table = jsonToArrowTable(schema, rows);
 
       expect(table.numRows).toBe(1000);
-      const result = table.toArray();
+      const result = rowsOf(table);
       expect(result[0].id).toBe(0);
       expect(result[999].id).toBe(999);
       expect(result[999].value).toBeCloseTo(1498.5, 1);
@@ -412,7 +437,7 @@ describe('arrow-utils', () => {
       expect(table.numCols).toBe(4);
 
       // Verify data integrity
-      const result = table.toArray();
+      const result = rowsOf(table);
       expect(result[0].id).toBe(apiResponse[0].id);
       expect(result[0].name).toBe(apiResponse[0].name);
       expect(result[0].score).toBeCloseTo(apiResponse[0].score, 2);
@@ -432,9 +457,6 @@ describe('arrow-utils', () => {
 
   describe('serializeArrowField', () => {
     it('should serialize simple types as strings', () => {
-      const { serializeArrowField } = require('./arrow-utils');
-      const { Int64 } = require('apache-arrow');
-
       const int64Field = { name: 'id', type: new Int64(), nullable: false };
       const result = serializeArrowField(int64Field);
 
@@ -446,9 +468,6 @@ describe('arrow-utils', () => {
     });
 
     it('should serialize Timestamp types with unit and timezone', () => {
-      const { serializeArrowField } = require('./arrow-utils');
-      const { Timestamp, TimeUnit } = require('apache-arrow');
-
       // TimeUnit.MILLISECOND = 1
       const timestampField = {
         name: 'created_at',
@@ -464,9 +483,6 @@ describe('arrow-utils', () => {
     });
 
     it('should serialize List types with nested structure', () => {
-      const { serializeArrowField } = require('./arrow-utils');
-      const { List, Field, Utf8 } = require('apache-arrow');
-
       const listField = {
         name: 'tags',
         type: new List(new Field('item', new Utf8(), true)),
@@ -487,9 +503,6 @@ describe('arrow-utils', () => {
     });
 
     it('should serialize Struct types with multiple fields', () => {
-      const { serializeArrowField } = require('./arrow-utils');
-      const { Struct, Field, Utf8, Int64 } = require('apache-arrow');
-
       const structField = {
         name: 'user',
         type: new Struct([
