@@ -1,7 +1,7 @@
 {
-    "buildCommand": "cd ../../.. && npm ci && npm run build && cd test/apps/vercel-nextjs && npm ci && npm run build",
+    "buildCommand": "cd ../../.. && npm run build && cd test/apps/vercel-nextjs && npm run build",
     "devCommand": "npm run dev",
-    "installCommand": "cd ../../.. && npm ci && cd test/apps/vercel-nextjs && npm ci",
+    "installCommand": "cd ../../.. && npm ci --include=dev && cd test/apps/vercel-nextjs && npm ci --include=dev",
     "framework": "nextjs",
     "regions": [
         "iad1"
