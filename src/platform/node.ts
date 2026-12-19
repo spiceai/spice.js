@@ -7,6 +7,7 @@ import * as https from 'https';
 import os from 'os';
 import { Agent, Dispatcher1Wrapper } from 'undici';
 import type { Dispatcher } from 'undici';
+import type { RequestInit as NodeFetchRequestInit } from 'node-fetch';
 import type {
   PlatformAdapter,
   FetchOptions,
@@ -53,7 +54,7 @@ const fetchDispatcher = forGlobalFetch(
  * when no global fetch exists.
  */
 export function hasGlobalFetch(): boolean {
-  return typeof (globalThis as any).fetch === 'function';
+  return typeof globalThis.fetch === 'function';
 }
 
 /** Test helper: the dispatcher passed to global fetch, wrapping the Undici Agent. */
@@ -64,6 +65,28 @@ export function getNodeFetchDispatcher(): Dispatcher {
 interface HttpTransport {
   dispatcher: Dispatcher;
   httpsAgent: https.Agent;
+}
+
+/**
+ * The parts of a fetch response this adapter reads. Responses from global
+ * fetch and from node-fetch both have them.
+ */
+interface NodeFetchResponse {
+  ok: boolean;
+  status: number;
+  statusText: string;
+  headers: { get(name: string): string | null };
+  text(): Promise<string>;
+  json(): Promise<unknown>;
+}
+
+/**
+ * The `EdgeRuntime` global, which Vercel's Edge Runtime sets to its name (a
+ * string); other runtimes leave it undefined.
+ */
+function edgeRuntimeName(): string | undefined {
+  // Reflect.get is typed `any`; the type is the one Vercel documents.
+  return Reflect.get(globalThis, 'EdgeRuntime') as string | undefined;
 }
 
 /**
@@ -128,8 +151,9 @@ class NodePlatformAdapter implements PlatformAdapter {
     if (process.env.NETLIFY) {
       return `Netlify Node.js ${process.version}`;
     }
-    if (typeof (globalThis as any).EdgeRuntime !== 'undefined') {
-      return `Vercel Edge Runtime ${(globalThis as any).EdgeRuntime}`;
+    const edgeRuntime = edgeRuntimeName();
+    if (typeof edgeRuntime !== 'undefined') {
+      return `Vercel Edge Runtime ${edgeRuntime}`;
     }
     if (process.env.DENO_DEPLOYMENT_ID) {
       return `Deno Deploy ${process.version}`;
@@ -142,20 +166,23 @@ class NodePlatformAdapter implements PlatformAdapter {
 
   async fetch(url: string, options: FetchOptions): Promise<FetchResponse> {
     const transport = transportFor(options.tls);
-    let response: any;
+    let response: NodeFetchResponse;
     if (hasGlobalFetch()) {
-      response = await (globalThis as any).fetch(url, {
+      // Undici reads `dispatcher`; the DOM RequestInit type does not declare it.
+      const init = {
         headers: { ...options.headers },
         method: options.method,
         body: options.body,
         signal: options.signal,
         dispatcher: transport.dispatcher,
-      });
+      };
+      response = await globalThis.fetch(url, init);
     } else {
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      const nodeFetch = require('node-fetch');
+      // Loaded only here, as a fallback: compiled to CommonJS this is the same
+      // lazy require('node-fetch').
+      const nodeFetch = await import('node-fetch');
       const fetchFn = nodeFetch.default ?? nodeFetch;
-      const fetchOptions: Record<string, unknown> = {
+      const fetchOptions: NodeFetchRequestInit = {
         headers: new nodeFetch.Headers(options.headers),
         method: options.method,
         body: options.body,

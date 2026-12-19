@@ -9,46 +9,76 @@ import * as grpc from '@grpc/grpc-js';
 const FLIGHT_QUERY_MAX_RETRIES = 3;
 const SPICE_NO_RETRY = '_SPICE_NO_RETRY';
 
-function dontRetry(err: any) {
+/**
+ * A failure that carries a gRPC status code, as grpc-js's `ServiceError` does.
+ */
+type GrpcStatusError = Error & { code: grpc.status };
+
+/** How the retried operation finally ended. */
+type Outcome<Type> = { ok: true; value: Type } | { ok: false; error: unknown };
+
+/**
+ * Whether `value` holds properties: `value[key]` reads one off any object or
+ * function. Every other value has none of the properties read here.
+ */
+function isPropertyBag(value: unknown): value is Record<string, unknown> {
+  return (
+    (typeof value === 'object' && value !== null) || typeof value === 'function'
+  );
+}
+
+function dontRetry(err: unknown): void {
+  if (!isPropertyBag(err)) {
+    // Strict-mode code throws a TypeError when it sets a property on a
+    // primitive, as `err[SPICE_NO_RETRY] = true` did on one.
+    throw new TypeError(`Cannot mark a ${typeof err} as not retryable`);
+  }
   err[SPICE_NO_RETRY] = true;
 }
 
-function shouldRetryOperationForError(err: any): boolean {
+function shouldRetryOperationForError(err: unknown): err is GrpcStatusError {
+  if (!isPropertyBag(err)) {
+    return false;
+  }
+
   // error marked as permanent so operation should not be retried
-  if (err && err[SPICE_NO_RETRY]) {
+  if (err[SPICE_NO_RETRY]) {
     return false;
   }
 
   // the caller cancelled, so retrying would restart the work they just stopped
-  const name: unknown = (err as { name?: unknown } | null | undefined)?.name;
+  const name = err.name;
   if (name === 'AbortError' || name === 'TimeoutError') {
     return false;
   }
 
-  let code = err && err.code;
+  const code = err.code;
 
   if (!code) {
     return false;
   }
 
-  return [
-    grpc.status.UNAVAILABLE,
-    grpc.status.DEADLINE_EXCEEDED,
-    grpc.status.ABORTED,
-    grpc.status.INTERNAL,
-    grpc.status.UNKNOWN,
-  ].includes(code);
+  return (
+    typeof code === 'number' &&
+    [
+      grpc.status.UNAVAILABLE,
+      grpc.status.DEADLINE_EXCEEDED,
+      grpc.status.ABORTED,
+      grpc.status.INTERNAL,
+      grpc.status.UNKNOWN,
+    ].includes(code)
+  );
 }
 
 async function retryWithExponentialBackoff<Type>(
-  operation: any,
+  operation: () => Promise<Type>,
   maxRetries: number
 ): Promise<Type> {
   if (maxRetries < 0) {
     throw new Error('maxRetries must be greater than or equal to 0');
   }
 
-  return new Promise((resolve, reject) => {
+  const outcome = await new Promise<Outcome<Type>>((settle) => {
     const operationRetry = retry.operation({
       retries: maxRetries,
       // the exponential factor that will be used
@@ -57,9 +87,9 @@ async function retryWithExponentialBackoff<Type>(
 
     operationRetry.attempt(() => {
       operation()
-        .then(resolve)
-        .catch((err: any) => {
-          let shouldRetry = shouldRetryOperationForError(err);
+        .then((value) => settle({ ok: true, value }))
+        .catch((err: unknown) => {
+          const shouldRetry = shouldRetryOperationForError(err);
 
           if (shouldRetry && operationRetry.retry(err)) {
             return;
@@ -67,10 +97,16 @@ async function retryWithExponentialBackoff<Type>(
 
           // in case we didn't try to retry the operation then mainError will be null
           // so we need to pass err for this scenario as an alternative
-          reject(operationRetry.mainError() || err);
+          settle({ ok: false, error: operationRetry.mainError() || err });
         });
     });
   });
+
+  // The operation's own failure, passed on as it was raised.
+  if (!outcome.ok) {
+    throw outcome.error;
+  }
+  return outcome.value;
 }
 
 export { FLIGHT_QUERY_MAX_RETRIES, dontRetry, retryWithExponentialBackoff };

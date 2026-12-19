@@ -9,7 +9,17 @@ import * as protoLoader from '@grpc/proto-loader';
 import * as protobuf from 'protobufjs';
 import { EventEmitter } from 'stream';
 import { Message } from 'apache-arrow';
-import { FlightClient, FlightInfo, DescriptorType, Ticket } from '../flight';
+import {
+  Action,
+  DescriptorType,
+  FlightData,
+  FlightDescriptor,
+  FlightInfo,
+  PutResult,
+  Result,
+  Ticket,
+} from '../flight';
+import type { QueryParameters } from '../interfaces';
 import { platform } from '../platform/node';
 import { Logger } from '../logger';
 import {
@@ -21,6 +31,33 @@ import {
   serializeNamedParametersToIPC,
   serializeParametersToIPC,
 } from '../adbc/client';
+
+/**
+ * The Flight service methods this client calls. grpc-js generates them from
+ * Flight.proto at runtime, so its own types know them only as `Function`.
+ */
+interface FlightServiceClient extends grpc.Client {
+  GetFlightInfo(
+    descriptor: FlightDescriptor,
+    callback: grpc.requestCallback<FlightInfo>,
+  ): grpc.ClientUnaryCall;
+  DoGet(ticket: Ticket): grpc.ClientReadableStream<FlightData>;
+  DoAction(action: Action): grpc.ClientReadableStream<Result>;
+  DoPut(): grpc.ClientDuplexStream<FlightData, DoPutResponse>;
+}
+
+/** The client constructor grpc-js generates for Flight.proto's FlightService. */
+type FlightServiceConstructor = new (
+  address: string,
+  credentials: grpc.ChannelCredentials,
+  options?: grpc.ClientOptions,
+) => FlightServiceClient;
+
+/**
+ * A DoPut response. proto-loader camel-cases field names (`keepCase: false`);
+ * `app_metadata`, the field's name in Flight.proto, is read as a fallback.
+ */
+type DoPutResponse = Partial<PutResult> & { app_metadata?: Buffer };
 
 /** Marks the start of each message in an Arrow IPC stream. */
 const IPC_CONTINUATION_MARKER = 0xffffffff;
@@ -159,8 +196,44 @@ const fullProtoPath =
 
 // In-memory proto content cache
 let protoContent: string | null = null;
-let flightProto: any = null;
+/** The `arrow.flight.protocol` package loaded from Flight.proto. */
+let flightProto: grpc.GrpcObject | null = null;
 let grpcAvailable = false;
+
+/**
+ * Whether `value` holds properties: `value[key]` reads one off any object or
+ * function. Every other value has none of the properties read here.
+ */
+function isPropertyBag(value: unknown): value is Record<string, unknown> {
+  return (
+    (typeof value === 'object' && value !== null) || typeof value === 'function'
+  );
+}
+
+/** The `message` of a thrown value; undefined when it has none. */
+function messageOf(error: unknown): unknown {
+  return isPropertyBag(error) ? error.message : undefined;
+}
+
+/**
+ * Whether a member of a loaded proto is a package. grpc-js nests packages as
+ * plain objects; services are constructors, and message and enum definitions
+ * carry a `format`.
+ */
+function isProtoPackage(member: unknown): member is grpc.GrpcObject {
+  return typeof member === 'object' && member !== null && !('format' in member);
+}
+
+/**
+ * Whether a member of the Flight protocol package is the FlightService client
+ * constructor: the only function grpc-js puts there is the one it generates
+ * for the FlightService service in Flight.proto.
+ */
+function isFlightServiceConstructor(
+  member: unknown,
+): member is FlightServiceConstructor {
+  return typeof member === 'function';
+}
 
 /**
  * Downloads the Flight.proto file from the remote URL and keeps it in memory
@@ -183,8 +256,10 @@ async function downloadProtoFile(logger?: Logger): Promise<string> {
     logger?.info('[spice.js] Flight.proto downloaded successfully');
 
     return content;
-  } catch (error: any) {
-    logger?.warn(`[spice.js] Failed to download proto file: ${error.message}`);
+  } catch (error) {
+    logger?.warn(
+      `[spice.js] Failed to download proto file: ${String(messageOf(error))}`,
+    );
     throw error;
   }
 }
@@ -202,7 +277,7 @@ async function loadProtoContent(logger?: Logger): Promise<string | null> {
   // Try to download
   try {
     return await downloadProtoFile(logger);
-  } catch (error) {
+  } catch {
     return null;
   }
 }
@@ -210,7 +285,10 @@ async function loadProtoContent(logger?: Logger): Promise<string | null> {
 /**
  * Loads proto definition from content in memory using protobufjs
  */
-function loadProtoFromContent(content: string, logger?: Logger): any {
+function loadProtoFromContent(
+  content: string,
+  logger?: Logger,
+): grpc.GrpcObject {
   try {
     // Parse the proto content directly in memory using protobufjs
     const root = protobuf.parse(content, { keepCase: false }).root;
@@ -227,12 +305,21 @@ function loadProtoFromContent(content: string, logger?: Logger): any {
       oneofs: true,
     });
 
-    const arrow = grpc.loadPackageDefinition(packageDefinition).arrow as any;
-    return arrow.flight.protocol;
-  } catch (error: any) {
+    let protocol = grpc.loadPackageDefinition(packageDefinition);
+    for (const name of ['arrow', 'flight', 'protocol']) {
+      const member = protocol[name];
+      if (!isProtoPackage(member)) {
+        throw new Error(
+          'Flight.proto does not define the arrow.flight.protocol package',
+        );
+      }
+      protocol = member;
+    }
+    return protocol;
+  } catch (error) {
     logger?.info(
       '[spice.js] Failed to load proto from content:',
-      error.message,
+      messageOf(error),
     );
     throw error;
   }
@@ -250,7 +337,7 @@ function initializeProto(): void {
       protoContent = content;
       grpcAvailable = true;
     }
-  } catch (error: any) {
+  } catch {
     // Silent failure - will attempt download during client initialization
     grpcAvailable = false;
   }
@@ -328,9 +415,9 @@ export class GrpcFlightClient {
       flightProto = proto;
       grpcAvailable = true;
       this.useGrpc = true;
-    } catch (error: any) {
+    } catch (error) {
       this.logger.warn(
-        `[spice.js] gRPC initialization failed: ${error.message}. Using HTTP endpoint.`,
+        `[spice.js] gRPC initialization failed: ${String(messageOf(error))}. Using HTTP endpoint.`,
       );
       this.useGrpc = false;
     }
@@ -350,8 +437,9 @@ export class GrpcFlightClient {
     return { ...this.channelOptions };
   }
 
-  private createClient(meta: grpc.Metadata): FlightClient {
-    if (!flightProto?.FlightService) {
+  private createClient(meta: grpc.Metadata): FlightServiceClient {
+    const FlightService = flightProto?.FlightService;
+    if (!isFlightServiceConstructor(FlightService)) {
       throw new Error('gRPC Flight protocol not initialized');
     }
 
@@ -360,14 +448,14 @@ export class GrpcFlightClient {
     if (!this.flightTlsEnabled) {
       // grpc-js refuses to send call credentials over an insecure channel, so the
       // auth/user-agent metadata is attached with a client interceptor instead.
-      const metadataInterceptor = (options: any, nextCall: any) =>
+      const metadataInterceptor: grpc.Interceptor = (options, nextCall) =>
         new grpc.InterceptingCall(nextCall(options), {
-          start: (metadata: grpc.Metadata, listener: any, next: any) => {
+          start: (metadata, listener, next) => {
             metadata.merge(meta);
             next(metadata, listener);
           },
         });
-      return new flightProto.FlightService(
+      return new FlightService(
         this.flightUrl,
         grpc.credentials.createInsecure(),
         { ...channelOptions, interceptors: [metadataInterceptor] },
@@ -378,20 +466,16 @@ export class GrpcFlightClient {
     const clientCert = this.tlsClientCertFile ? fs.readFileSync(this.tlsClientCertFile) : null;
     const clientKey = this.tlsClientKeyFile ? fs.readFileSync(this.tlsClientKeyFile) : null;
     const creds = grpc.credentials.createSsl(rootCerts, clientKey, clientCert);
-    const metaCallback = (_params: any, callback: any) => {
-      callback(null, meta);
-    };
-    const callCreds =
-      grpc.credentials.createFromMetadataGenerator(metaCallback);
+    const callCreds = grpc.credentials.createFromMetadataGenerator(
+      (_params, callback) => {
+        callback(null, meta);
+      },
+    );
     const combCreds = grpc.credentials.combineChannelCredentials(
       creds,
       callCreds,
     );
-    return new flightProto.FlightService(
-      this.flightUrl,
-      combCreds,
-      channelOptions,
-    );
+    return new FlightService(this.flightUrl, combCreds, channelOptions);
   }
 
   /**
@@ -403,9 +487,9 @@ export class GrpcFlightClient {
    * survive the round trip.
    */
   private async executePreparedStatement(
-    client: FlightClient,
+    client: FlightServiceClient,
     queryText: string,
-    parameters: any[] | Record<string, any>,
+    parameters: QueryParameters,
   ): Promise<EventEmitter> {
     const created = await this.doAction(
       client,
@@ -440,7 +524,7 @@ export class GrpcFlightClient {
             type: DescriptorType.CMD,
             cmd: encodeCommandPreparedStatementQuery(handle),
           },
-          (err: any, result: FlightInfo) => {
+          (err, result) => {
             if (err) {
               reject(err);
               return;
@@ -486,14 +570,14 @@ export class GrpcFlightClient {
    * Sends a DoAction and collects its results.
    */
   private doAction(
-    client: FlightClient,
+    client: FlightServiceClient,
     type: string,
     body: Buffer,
-  ): Promise<any[]> {
+  ): Promise<Result[]> {
     return new Promise((resolve, reject) => {
-      const results: any[] = [];
+      const results: Result[] = [];
       const call = client.DoAction({ type, body });
-      call.on('data', (data: any) => results.push(data));
+      call.on('data', (data: Result) => results.push(data));
       call.on('error', reject);
       call.on('end', () => resolve(results));
     });
@@ -505,15 +589,15 @@ export class GrpcFlightClient {
    * Returns the handle to use for the query — the server may hand back an updated one.
    */
   private bindParameters(
-    client: FlightClient,
+    client: FlightServiceClient,
     handle: Buffer,
     ipcBytes: Uint8Array,
   ): Promise<Buffer> {
     return new Promise((resolve, reject) => {
-      const results: any[] = [];
+      const results: DoPutResponse[] = [];
       const call = client.DoPut();
 
-      call.on('data', (data: any) => results.push(data));
+      call.on('data', (data: DoPutResponse) => results.push(data));
       call.on('error', reject);
       call.on('end', () => {
         const metadata = results[0]?.appMetadata ?? results[0]?.app_metadata;
@@ -554,7 +638,7 @@ export class GrpcFlightClient {
 
   async executeQuery(
     queryText: string,
-    parameters?: any,
+    parameters?: QueryParameters,
     headers?: { [key: string]: string },
   ): Promise<EventEmitter> {
     const meta = new grpc.Metadata();
@@ -570,7 +654,7 @@ export class GrpcFlightClient {
       });
     }
 
-    const client: FlightClient = this.createClient(meta);
+    const client = this.createClient(meta);
 
     // Check if we have parameters to bind
     const hasParameters =
@@ -590,7 +674,7 @@ export class GrpcFlightClient {
     const flightTicket = await new Promise<Ticket>((resolve, reject) => {
       client.GetFlightInfo(
         { type: DescriptorType.CMD, cmd: commandBuff },
-        (err: any, result: FlightInfo) => {
+        (err, result) => {
           if (err) {
             reject(err);
             return;

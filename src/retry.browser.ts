@@ -6,46 +6,66 @@
 const FLIGHT_QUERY_MAX_RETRIES = 3;
 const SPICE_NO_RETRY = '_SPICE_NO_RETRY';
 
-function dontRetry(err: any) {
+/**
+ * Whether `value` holds properties: `value[key]` reads one off any object or
+ * function. Every other value has none of the properties read here.
+ */
+function isPropertyBag(value: unknown): value is Record<string, unknown> {
+  return (
+    (typeof value === 'object' && value !== null) || typeof value === 'function'
+  );
+}
+
+function dontRetry(err: unknown): void {
+  if (!isPropertyBag(err)) {
+    // Strict-mode code throws a TypeError when it sets a property on a
+    // primitive, as `err[SPICE_NO_RETRY] = true` did on one.
+    throw new TypeError(`Cannot mark a ${typeof err} as not retryable`);
+  }
   err[SPICE_NO_RETRY] = true;
 }
 
-function shouldRetryOperationForError(err: any): boolean {
+function shouldRetryOperationForError(err: unknown): boolean {
+  if (!isPropertyBag(err)) {
+    return false;
+  }
+
   // error marked as permanent so operation should not be retried
-  if (err && err[SPICE_NO_RETRY]) {
+  if (err[SPICE_NO_RETRY]) {
     return false;
   }
 
   // the caller cancelled, so retrying would restart the work they just stopped
-  const name: unknown = (err as { name?: unknown } | null | undefined)?.name;
+  const name = err.name;
   if (name === 'AbortError' || name === 'TimeoutError') {
     return false;
   }
 
   // For HTTP errors, retry on 5xx server errors and some 4xx
-  if (err && err.status) {
+  if (err.status) {
     const status = err.status;
-    // Retry on 5xx server errors, 408 Request Timeout, and 429 Too Many Requests
-    return status >= 500 || status === 408 || status === 429;
+    // Retry on 5xx server errors, 408 Request Timeout, and 429 Too Many Requests.
+    // `Number` makes explicit the coercion `>=` applies to a non-number status.
+    return Number(status) >= 500 || status === 408 || status === 429;
   }
 
   return false;
 }
 
 async function retryWithExponentialBackoff<Type>(
-  operation: any,
+  operation: () => Promise<Type>,
   maxRetries: number
 ): Promise<Type> {
   if (maxRetries < 0) {
     throw new Error('maxRetries must be greater than or equal to 0');
   }
 
-  let lastError: any;
+  let lastError: unknown;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
       return await operation();
-    } catch (err: any) {
+    } catch (err) {
       lastError = err;
 
       const shouldRetry = shouldRetryOperationForError(err);
