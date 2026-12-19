@@ -1020,6 +1020,7 @@ export class SpiceClient {
             parameters,
             onData,
             headers,
+            signal,
           );
         }
       }
