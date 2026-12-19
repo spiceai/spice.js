@@ -248,3 +248,67 @@ describe('query cancellation over a real socket', () => {
     expect(clientHungUp).toBe(true);
   }, 20_000);
 });
+
+describe('query cancellation after a Flight failure falls back to HTTP', () => {
+  // Flight fails before any data arrives, so sql() retries the query over
+  // HTTP. The caller's signal must reach that request too.
+  const makeClient = () => {
+    const client = new SpiceClient({
+      apiKey: 'test-api-key',
+      httpUrl: 'http://localhost:8090',
+      logging: false,
+    });
+    client.setMaxRetries(0);
+    (client as any)._grpcClient = {
+      ensureInitialized: jest.fn().mockResolvedValue(true),
+      executeQuery: jest.fn().mockRejectedValue(new Error('flight broke')),
+    };
+    // A slow query: the request settles only when its signal aborts.
+    const fetchMock = jest.fn(
+      (_url: string, init: { signal?: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () =>
+            reject(init.signal!.reason),
+          );
+        }),
+    );
+    (client as any)._platform = {
+      ...(client as any)._platform,
+      fetch: fetchMock,
+    };
+    return { client, fetchMock };
+  };
+
+  it('passes options.signal to the fallback request', async () => {
+    const { client, fetchMock } = makeClient();
+    const controller = new AbortController();
+
+    const pending = client.sql('SELECT 1', { signal: controller.signal });
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][1].signal).toBe(controller.signal);
+    controller.abort(new Error('user cancelled'));
+    await expect(pending).rejects.toThrow('user cancelled');
+  });
+
+  it('rejects sql() when the caller aborts during the fallback', async () => {
+    const { client } = makeClient();
+    const controller = new AbortController();
+
+    const pending = client.sql('SELECT 1', { signal: controller.signal });
+    await new Promise((r) => setTimeout(r, 20));
+    controller.abort(new Error('user cancelled'));
+
+    const outcome = await Promise.race([
+      pending.then(
+        () => 'resolved',
+        (e: Error) => `rejected: ${e.message}`,
+      ),
+      new Promise((r) =>
+        setTimeout(() => r('still pending 500ms after abort'), 500),
+      ),
+    ]);
+    expect(outcome).toBe('rejected: user cancelled');
+  });
+});
