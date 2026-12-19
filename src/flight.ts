@@ -1,4 +1,5 @@
 import { EventEmitter } from 'stream';
+import type { ServiceError } from '@grpc/grpc-js';
 
 enum DescriptorType {
   UNKNOWN = 0,
@@ -58,23 +59,28 @@ type PutResult = {
   appMetadata: Buffer;
 };
 
+/** The bidirectional stream a DoPut call opens. */
+type PutStream = {
+  on(event: 'data', callback: (result: PutResult) => void): void;
+  on(event: 'error', callback: (err: ServiceError) => void): void;
+  on(event: 'end', callback: () => void): void;
+  write: (data: FlightData) => void;
+  end: () => void;
+};
+
 type FlightClient = {
   DoGet: (ticket: Ticket) => EventEmitter;
   GetFlightInfo: (
     descriptor: FlightDescriptor,
-    callback: (err: any, result: FlightInfo) => void,
+    callback: (err: ServiceError | null, result: FlightInfo) => void,
   ) => void;
   DoAction: (action: Action) => EventEmitter;
-  DoPut: () => {
-    on: (event: string, callback: (data: any) => void) => void;
-    write: (data: FlightData) => void;
-    end: () => void;
-  };
+  DoPut: () => PutStream;
   close: () => void;
 };
 
 const getIpcMessage = (flightData: FlightData): Buffer => {
-  let headerBuffer = Buffer.alloc(4);
+  const headerBuffer = Buffer.alloc(4);
   headerBuffer.writeUInt32LE(flightData.dataHeader.length, 0);
 
   return Buffer.concat([

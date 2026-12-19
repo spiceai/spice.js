@@ -133,6 +133,7 @@ export class Param {
   /**
    * The underlying value
    */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- public API: callers read `param.value` as the type they passed; `unknown` would make every such read a type error.
   readonly value: any;
 
   /**
@@ -143,9 +144,10 @@ export class Param {
   /**
    * Additional type options (precision, scale, timezone, etc.)
    */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- public API: callers read fields such as `param.options.precision` directly; `unknown` would make those reads type errors.
   readonly options?: any;
 
-  private constructor(value: any, type: ArrowTypeId, options?: any) {
+  private constructor(value: unknown, type: ArrowTypeId, options?: unknown) {
     this.value = value;
     this.type = type;
     this.options = options;
@@ -421,6 +423,7 @@ export class Param {
    * @param type - Arrow type identifier
    * @param options - Optional type-specific options
    */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- public API: the emitted signature of Param.of stays as published; code deriving types from it (e.g. `Parameters<typeof Param.of>`) would see `unknown` instead of `any`.
   static of(value: any, type: ArrowTypeId, options?: any): Param {
     return new Param(value, type, options);
   }

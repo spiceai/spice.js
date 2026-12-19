@@ -42,6 +42,7 @@ import {
   Uint64,
   Uint8,
   Utf8,
+  Vector,
 } from 'apache-arrow';
 
 /**
@@ -80,6 +81,27 @@ const PARAM_TYPE_IDS: { [key: string]: string } = {
   Null: 'null',
 };
 
+/** A parameter in the internal shape the column builder works with. */
+export interface NormalizedParam {
+  value: unknown;
+  /** Internal type name (`int32`, `timestamp`, ...); absent means infer it. */
+  dataType?: string;
+  /** Type options (precision and scale, unit, byte width) as the caller gave them. */
+  options?: unknown;
+}
+
+/**
+ * An object carrying a `value`: a {@link Param} (`{ value, type, options }`)
+ * or the internal `{ value, dataType, options }` shape. The other fields are
+ * read without trusting their types.
+ */
+interface ParamLike {
+  value: unknown;
+  dataType?: unknown;
+  type?: unknown;
+  options?: unknown;
+}
+
 /**
  * Normalizes a parameter into the `{ value, dataType }` shape the column
  * builder expects, whatever form the caller supplied.
@@ -87,11 +109,7 @@ const PARAM_TYPE_IDS: { [key: string]: string } = {
  * Accepts a raw value, a {@link Param} (`{ value, type, options }`), or an
  * already-internal `{ value, dataType }` object.
  */
-export function normalizeParam(param: any): {
-  value: any;
-  dataType?: string;
-  options?: any;
-} {
+export function normalizeParam(param: unknown): NormalizedParam {
   if (param === null || param === undefined || typeof param !== 'object') {
     return { value: param };
   }
@@ -100,20 +118,48 @@ export function normalizeParam(param: any): {
     return { value: param };
   }
 
+  const wrapped: ParamLike = param;
+
   // Internal shape already.
-  if (typeof param.dataType === 'string') {
-    return { value: param.value, dataType: param.dataType, options: param.options };
+  if (typeof wrapped.dataType === 'string') {
+    return {
+      value: wrapped.value,
+      dataType: wrapped.dataType,
+      options: wrapped.options,
+    };
   }
 
   // Public Param: { value, type: ArrowTypeId, options }.
-  if (typeof param.type === 'string') {
-    const mapped = PARAM_TYPE_IDS[param.type];
+  if (typeof wrapped.type === 'string') {
+    const mapped = PARAM_TYPE_IDS[wrapped.type];
     if (mapped) {
-      return { value: param.value, dataType: mapped, options: param.options };
+      return { value: wrapped.value, dataType: mapped, options: wrapped.options };
     }
   }
 
-  return { value: param.value, options: param.options };
+  return { value: wrapped.value, options: wrapped.options };
+}
+
+/**
+ * The option fields {@link arrowTypeFor} reads. Each is checked before use,
+ * since options come from the caller untyped.
+ */
+interface TypeOptionFields {
+  byteWidth?: unknown;
+  precision?: unknown;
+  scale?: unknown;
+  unit?: unknown;
+}
+
+/**
+ * The options as an object whose fields can be read. Absent options read as
+ * no fields, as `options?.field` did; a primitive has none of these fields.
+ */
+function typeOptionFields(options: unknown): TypeOptionFields {
+  return (typeof options === 'object' && options !== null) ||
+    typeof options === 'function'
+    ? options
+    : {};
 }
 
 /**
@@ -126,8 +172,9 @@ export function normalizeParam(param: any): {
  */
 export function arrowTypeFor(
   dataType: string | undefined,
-  options?: any,
+  options?: unknown,
 ): DataType | undefined {
+  const fields = typeOptionFields(options);
   switch (dataType) {
     case 'int8':
       return new Int8();
@@ -166,18 +213,18 @@ export function arrowTypeFor(
     case 'date64':
       return new DateMillisecond();
     case 'fixed_size_binary': {
-      const width = options?.byteWidth;
+      const width = fields.byteWidth;
       return typeof width === 'number' ? new FixedSizeBinary(width) : undefined;
     }
     case 'decimal128':
     case 'decimal256': {
-      const { precision, scale } = options ?? {};
+      const { precision, scale } = fields;
       return typeof precision === 'number' && typeof scale === 'number'
         ? new Decimal(scale, precision, dataType === 'decimal256' ? 256 : 128)
         : undefined;
     }
     case 'timestamp':
-      switch (options?.unit) {
+      switch (fields.unit) {
         case 'Second':
           return new TimestampSecond();
         case 'Millisecond':
@@ -190,7 +237,7 @@ export function arrowTypeFor(
       }
     case 'time32':
     case 'time64':
-      switch (options?.unit) {
+      switch (fields.unit) {
         case 'Second':
           return new TimeSecond();
         case 'Millisecond':
@@ -203,7 +250,7 @@ export function arrowTypeFor(
           return undefined;
       }
     case 'duration':
-      switch (options?.unit) {
+      switch (fields.unit) {
         case 'Second':
           return new DurationSecond();
         case 'Millisecond':
@@ -291,20 +338,43 @@ function decimalWords(unscaled: bigint, bitWidth: number): Uint32Array {
 }
 
 /**
+ * `BigInt(value)` for a parameter value of any type. BigInt itself accepts any
+ * value: it converts an object through ToPrimitive and throws for one that does
+ * not yield a valid integer. TypeScript's declaration lists only the primitive
+ * argument types, so the value is passed as one of them; it reaches BigInt
+ * unchanged, with the same result or error as before.
+ */
+function toBigInt(value: unknown): bigint {
+  return BigInt(value as bigint | boolean | number | string);
+}
+
+/**
+ * A parameter value as error-message text: `String(value)`, whatever the
+ * value's type, so the message shows the value as the caller passed it.
+ */
+function parameterText(value: unknown): string {
+  return String(value);
+}
+
+/**
  * Builds a vector for an explicitly typed parameter. Arrow's builders take epoch
  * milliseconds for temporal types and raw words for decimals, so values the SDK
  * accepts (Date, bigint in the declared unit, day counts, decimal strings) are
  * converted here instead of being handed to vectorFromArray as-is.
  */
-function buildTypedVector(values: any[], arrowType: DataType, dataType?: string) {
+function buildTypedVector(
+  values: readonly unknown[],
+  arrowType: DataType,
+  dataType?: string,
+): Vector {
   if (DataType.isTimestamp(arrowType)) {
-    const unit = (arrowType as any).unit as TimeUnit;
+    const unit = arrowType.unit;
     const raw = values.map((v) =>
       v === null || v === undefined
         ? null
         : v instanceof Date
           ? dateToUnit(v, unit)
-          : BigInt(v),
+          : toBigInt(v),
     );
     const vector = vectorFromArray(raw.map((v) => (v === null ? null : 0)), arrowType);
     const data = vector.data[0];
@@ -315,7 +385,7 @@ function buildTypedVector(values: any[], arrowType: DataType, dataType?: string)
           `Timestamp parameter ${v} is outside the signed 64-bit range for its unit`,
         );
       }
-      (data.values as BigInt64Array)[i] = v;
+      data.values[i] = v;
     });
     return vector;
   }
@@ -334,7 +404,7 @@ function buildTypedVector(values: any[], arrowType: DataType, dataType?: string)
     );
   }
   if (DataType.isDecimal(arrowType)) {
-    const { scale, precision, bitWidth } = arrowType as any;
+    const { scale, precision, bitWidth } = arrowType;
     const bound = 10n ** BigInt(precision);
     return vectorFromArray(
       values.map((v) => {
@@ -342,7 +412,7 @@ function buildTypedVector(values: any[], arrowType: DataType, dataType?: string)
         const unscaled = toUnscaledDecimal(v, scale);
         if (unscaled >= bound || unscaled <= -bound) {
           throw new Error(
-            `Decimal parameter ${String(v)} does not fit Decimal(${precision}, ${scale})`,
+            `Decimal parameter ${parameterText(v)} does not fit Decimal(${precision}, ${scale})`,
           );
         }
         return decimalWords(unscaled, bitWidth);
@@ -358,12 +428,12 @@ function buildTypedVector(values: any[], arrowType: DataType, dataType?: string)
  * and leaving the rest to Arrow's inference.
  */
 function buildParameterTable(
-  columns: { [key: string]: any[] },
-  types: { [key: string]: string },
-  optionsByField: { [key: string]: any },
+  columns: Record<string, unknown[]>,
+  types: Record<string, string>,
+  optionsByField: Record<string, unknown>,
 ): Table {
-  const explicit: { [key: string]: any } = {};
-  const inferred: { [key: string]: any[] } = {};
+  const explicit: Record<string, Vector> = {};
+  const inferred: Record<string, unknown[]> = {};
 
   for (const [name, values] of Object.entries(columns)) {
     const arrowType = arrowTypeFor(types[name], optionsByField[name]);
@@ -380,11 +450,16 @@ function buildParameterTable(
 
   // tableFromArrays infers from raw arrays; explicitly typed vectors go
   // through the Table constructor. Merge so field order follows `columns`.
-  const merged: { [key: string]: any } = {};
+  const merged: Record<string, Vector> = {};
   const inferredTable =
     Object.keys(inferred).length > 0 ? tableFromArrays(inferred) : null;
   for (const name of Object.keys(columns)) {
-    merged[name] = explicit[name] ?? inferredTable?.getChild(name);
+    // Every column is either explicit or in inferredTable, so one is found.
+    const column = explicit[name] ?? inferredTable?.getChild(name);
+    if (!column) {
+      throw new Error(`No vector was built for parameter ${name}`);
+    }
+    merged[name] = column;
   }
   return new Table(merged);
 }
@@ -394,21 +469,21 @@ function buildParameterTable(
  * If dataType is undefined, the type will be inferred from the value.
  */
 export interface Param {
-  value: any;
+  value: unknown;
   dataType?: string;
 }
 
 /**
  * Creates a new parameter with inferred type
  */
-export function newParam(value: any): Param {
+export function newParam(value: unknown): Param {
   return { value };
 }
 
 /**
  * Creates a new parameter with explicit type
  */
-export function newTypedParam(value: any, dataType: string): Param {
+export function newTypedParam(value: unknown, dataType: string): Param {
   return { value, dataType };
 }
 
@@ -497,7 +572,7 @@ export function nullParam(): Param {
 /**
  * Infers the Arrow data type string from a JavaScript value
  */
-export function inferArrowType(value: any): string {
+export function inferArrowType(value: unknown): string {
   if (value === null || value === undefined) {
     return 'utf8'; // Use string for null values
   }
@@ -536,7 +611,7 @@ export function inferArrowType(value: any): string {
 /**
  * Converts a JavaScript value to the appropriate Arrow-compatible format
  */
-function convertValue(value: any, dataType: string): any {
+function convertValue(value: unknown, dataType: string): unknown {
   if (value === null || value === undefined) {
     return null;
   }
@@ -563,21 +638,29 @@ function convertValue(value: any, dataType: string): any {
   return value;
 }
 
+/** Single-row parameter columns, keyed by field name, with their types and options. */
+export interface ParameterColumns {
+  /** Each field's values, converted for its type. */
+  columns: Record<string, unknown[]>;
+  /** Each field's internal type name, given or inferred. */
+  types: Record<string, string>;
+  /** Each field's type options, as the caller gave them. */
+  options: Record<string, unknown>;
+}
+
 /**
  * Builds column data for Arrow table from parameters
  */
-export function buildParameterColumns(params: any[]): {
-  columns: { [key: string]: any[] };
-  types: { [key: string]: string };
-  options: { [key: string]: any };
-} {
+export function buildParameterColumns(
+  params: readonly unknown[],
+): ParameterColumns {
   if (params.length === 0) {
     return { columns: {}, types: {}, options: {} };
   }
 
-  const columns: { [key: string]: any[] } = {};
-  const types: { [key: string]: string } = {};
-  const options: { [key: string]: any } = {};
+  const columns: Record<string, unknown[]> = {};
+  const types: Record<string, string> = {};
+  const options: Record<string, unknown> = {};
 
   for (let i = 0; i < params.length; i++) {
     const fieldName = `$${i + 1}`;
@@ -595,7 +678,7 @@ export function buildParameterColumns(params: any[]): {
 /**
  * Serializes parameters to Arrow IPC format for DoPut
  */
-export function serializeParametersToIPC(params: any[]): Uint8Array {
+export function serializeParametersToIPC(params: readonly unknown[]): Uint8Array {
   if (params.length === 0) {
     return new Uint8Array(0);
   }
@@ -615,14 +698,12 @@ export function serializeParametersToIPC(params: any[]): Uint8Array {
  * Positional parameters are the other way round: those columns are named `$1`, `$2`
  * (see {@link buildParameterColumns}).
  */
-export function buildNamedParameterColumns(params: Record<string, any>): {
-  columns: { [key: string]: any[] };
-  types: { [key: string]: string };
-  options: { [key: string]: any };
-} {
-  const columns: { [key: string]: any[] } = {};
-  const types: { [key: string]: string } = {};
-  const options: { [key: string]: any } = {};
+export function buildNamedParameterColumns(
+  params: Record<string, unknown>,
+): ParameterColumns {
+  const columns: Record<string, unknown[]> = {};
+  const types: Record<string, string> = {};
+  const options: Record<string, unknown> = {};
 
   for (const [name, param] of Object.entries(params)) {
     const fieldName = name.startsWith('$') ? name.slice(1) : name;
@@ -641,7 +722,7 @@ export function buildNamedParameterColumns(params: Record<string, any>): {
  * Serializes named parameters to Arrow IPC format for DoPut
  */
 export function serializeNamedParametersToIPC(
-  params: Record<string, any>,
+  params: Record<string, unknown>,
 ): Uint8Array {
   if (Object.keys(params).length === 0) {
     return new Uint8Array(0);
