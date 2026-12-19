@@ -12,14 +12,16 @@ export class GrpcFlightClient {
     // No-op constructor
   }
 
-  async ensureInitialized(): Promise<boolean> {
-    return false;
+  ensureInitialized(): Promise<boolean> {
+    return Promise.resolve(false);
   }
 
-  async executeQuery(
+  executeQuery(
     _queryText: string,
     _headers?: { [key: string]: string },
-  ): Promise<any> {
-    throw new Error('gRPC is not supported in browser environments');
+  ): Promise<never> {
+    return Promise.reject(
+      new Error('gRPC is not supported in browser environments'),
+    );
   }
 }

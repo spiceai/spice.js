@@ -81,7 +81,7 @@ export function parseJsonLossless(
   mode: UnsafeIntegerMode = 'bigint',
   forceFallback = false,
   keepInexactNumbers = false,
-): any {
+): unknown {
   const gate = keepInexactNumbers ? MAYBE_INEXACT_NUMBER : MAYBE_UNSAFE_INTEGER;
   if (!gate.test(text)) {
     return JSON.parse(text);
@@ -121,7 +121,7 @@ class LosslessParser {
     private readonly keepInexactNumbers = false,
   ) {}
 
-  parseDocument(): any {
+  parseDocument(): unknown {
     this.skipWhitespace();
     const value = this.parseValue();
     this.skipWhitespace();
@@ -148,7 +148,7 @@ class LosslessParser {
     }
   }
 
-  private parseValue(): any {
+  private parseValue(): unknown {
     const c = this.text[this.pos];
     switch (c) {
       case '{':
@@ -255,8 +255,10 @@ class LosslessParser {
         // closing quote
         this.pos++;
         const raw = text.slice(start, this.pos);
-        // Delegate escape decoding and validation to the native parser.
-        return hasEscape ? JSON.parse(raw) : raw.slice(1, -1);
+        // Delegate escape decoding and validation to the native parser. `raw`
+        // is one complete JSON string literal, so JSON.parse yields a string
+        // (or throws).
+        return hasEscape ? (JSON.parse(raw) as string) : raw.slice(1, -1);
       }
       if (c === 0x5c) {
         hasEscape = true;

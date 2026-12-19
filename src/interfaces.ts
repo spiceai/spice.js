@@ -67,6 +67,7 @@ export interface SqlV1JsonResponse {
   schema: {
     fields: SchemaField[];
   };
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- public API: callers read result rows as `row.column`; `unknown[]` would make every such read a type error.
   data: any[];
   execution_time_ms: number;
 }
@@ -92,6 +93,7 @@ export interface NsqlResponse {
   schema: {
     fields: SchemaField[];
   };
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- public API: callers read result rows as `row.column`; `unknown[]` would make every such read a type error.
   data: any[];
   sql: string;
 }
@@ -189,24 +191,28 @@ export interface SearchMatch {
    * The matches for this result
    */
   matches: {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- public API: callers use these values directly (e.g. `match.matches.title`); `unknown` would make each use a type error.
     [key: string]: any;
   };
   /**
    * Primary key(s) identifying the matched item in the dataset
    */
   primary_key: {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- public API: callers use these values directly (e.g. `match.primary_key.title`); `unknown` would make each use a type error.
     [key: string]: any;
   };
   /**
    * Additional data from the dataset requested by the user
    */
   data: {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- public API: callers use these values directly (e.g. `match.data.title`); `unknown` would make each use a type error.
     [key: string]: any;
   };
   /**
    * Metadata associated with the match
    */
   metadata: {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- public API: callers use these values directly (e.g. `match.metadata.title`); `unknown` would make each use a type error.
     [key: string]: any;
   };
 }
@@ -310,6 +316,7 @@ export interface CancelActiveQueryResponse {
 
 // Legacy interface for backward compatibility
 /** @deprecated Use RefreshAccelerationOptions instead */
+// eslint-disable-next-line @typescript-eslint/no-empty-object-type -- public API: stays an interface so callers' declaration merging keeps working
 export interface RefreshOverrides extends RefreshAccelerationOptions {}
 
 /**

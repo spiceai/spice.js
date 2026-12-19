@@ -50,5 +50,5 @@ export interface FetchResponse {
     get(name: string): string | null;
   };
   text(): Promise<string>;
-  json(): Promise<any>;
+  json(): Promise<unknown>;
 }

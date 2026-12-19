@@ -71,13 +71,18 @@ function validSpec(
   return { bitWidth, precision, scale };
 }
 
+/** Whether a value is a non-array object, whose properties can be read by name. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 /**
  * Reads a declared decimal type: `{ Decimal128: [precision, scale] }`,
  * `{ Decimal256: [precision, scale] }`, or the string form
  * `Decimal128(38, 10)`. Returns `null` for any other type, and for a
  * precision or scale outside Arrow's limits.
  */
-export function decimalSpecOf(dataType: any): DecimalSpec | null {
+export function decimalSpecOf(dataType: unknown): DecimalSpec | null {
   if (dataType === null || dataType === undefined) return null;
   if (typeof dataType === 'string') {
     const match = /^Decimal(128|256)\(\s*(\d+)\s*,\s*(-?\d+)\s*\)$/i.exec(
@@ -90,11 +95,12 @@ export function decimalSpecOf(dataType: any): DecimalSpec | null {
       Number(match[3]),
     );
   }
-  if (typeof dataType === 'object' && !Array.isArray(dataType)) {
+  if (isRecord(dataType)) {
     for (const bitWidth of [128, 256] as const) {
       const args = dataType[`Decimal${bitWidth}`];
       if (Array.isArray(args)) {
-        return validSpec(bitWidth, args[0], args[1]);
+        const declared: readonly unknown[] = args;
+        return validSpec(bitWidth, declared[0], declared[1]);
       }
     }
   }
@@ -102,7 +108,7 @@ export function decimalSpecOf(dataType: any): DecimalSpec | null {
 }
 
 /** Whether a declared type is any decimal type (even one without precision). */
-export function isDecimalDeclared(dataType: any): boolean {
+export function isDecimalDeclared(dataType: unknown): boolean {
   if (decimalSpecOf(dataType)) return true;
   if (typeof dataType === 'string') return /^decimal|^numeric/i.test(dataType);
   return (

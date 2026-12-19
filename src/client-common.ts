@@ -24,6 +24,7 @@ import {
   type AsyncQuerySummary,
   type ListQueriesResponse,
   type ConnectionDetails,
+  type SchemaField,
 } from './interfaces';
 import {
   AsyncQuery,
@@ -65,11 +66,105 @@ import { Param } from './param';
 // Retry will be imported by the platform-specific entry point
 export interface RetryModule {
   FLIGHT_QUERY_MAX_RETRIES: number;
-  dontRetry(err: any): void;
+  dontRetry(err: unknown): void;
   retryWithExponentialBackoff<T>(
-    operation: any,
+    operation: () => Promise<T>,
     maxRetries: number,
   ): Promise<T>;
+}
+
+/**
+ * The parts of an Arrow data type the row conversions read. Arrow's
+ * `DataType` subclasses carry `timezone` (Timestamp), `scale` (Decimal) and
+ * `children` (List, Struct); a stand-in built from a JSON schema field
+ * carries `timezone` only.
+ */
+interface ArrowTypeLike {
+  toString(): string;
+  readonly timezone?: string | null;
+  readonly scale?: number;
+  readonly children?: ArrowFieldLike[];
+}
+
+/** An Arrow `Field`, or a stand-in for one, as the row conversions read it. */
+interface ArrowFieldLike {
+  readonly name: string;
+  readonly type: ArrowTypeLike;
+}
+
+/**
+ * A field of a JSON (`/v1/sql`) schema, as jsonToArrowTable attaches it to a
+ * table. `data_type` is Arrow's display string, e.g.
+ * `Timestamp(Nanosecond, Some("UTC"))`, or its serde object form.
+ */
+interface JsonSchemaField {
+  readonly name: string;
+  readonly data_type?: unknown;
+  readonly children?: JsonSchemaField[];
+}
+
+/**
+ * A field the List/Struct conversion is given: an Arrow field, or a JSON
+ * schema field, which has no Arrow `type`.
+ */
+interface ConvertibleField {
+  readonly name: string;
+  readonly type?: ArrowTypeLike;
+}
+
+/**
+ * The parts of an Arrow `Table` this module reads or replaces.
+ *
+ * apache-arrow declares `toArray()` as `any[]`; its rows are StructRowProxy
+ * objects read by column name (plain objects once
+ * wrapTableForDecimalConversion has replaced `toArray`). jsonToArrowTable
+ * attaches the JSON schema fields a table was built from as `_originalSchema`.
+ */
+interface ConvertibleTable {
+  toArray(): Record<string, unknown>[];
+  _originalSchema?: JsonSchemaField[];
+}
+
+/** The serde form of a Timestamp data type: `[unit, timezone]`. */
+type SerdeTimestamp = [unit: string, timezone: string | null];
+
+/**
+ * A `/v1/sql` response body in the SQL v1 JSON format. A legacy body may
+ * carry a bare array of fields as `schema`, which reads as having no `fields`.
+ */
+interface SqlV1Body {
+  schema?: SqlV1JsonResponse['schema'];
+  data?: unknown[];
+  /** Legacy name for `data`. */
+  rows?: unknown[];
+  row_count?: number;
+}
+
+/** A row of a `/v1/sql` JSON body: an object keyed by column, or an array. */
+type SqlJsonRow = Record<string, unknown> | unknown[];
+
+/**
+ * True for any non-null object, whose properties can then be read by name.
+ */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+/**
+ * A value that names itself a Buffer (`type: 'Buffer'`) and has a
+ * `toString`, which the HTTP parameters send as base64.
+ */
+interface BufferLike {
+  type: 'Buffer';
+  toString(encoding: string): string;
+}
+
+function isBufferLike(value: unknown): value is BufferLike {
+  return (
+    isRecord(value) &&
+    typeof value.toString === 'function' &&
+    value.type === 'Buffer'
+  );
 }
 
 /**
@@ -109,7 +204,10 @@ function previewMatches(preview: string, queryText: string): boolean {
 /**
  * Helper function to recursively convert timestamps in nested structures
  */
-function convertTimestampsInValue(value: any, field?: any): any {
+function convertTimestampsInValue(
+  value: unknown,
+  field?: JsonSchemaField,
+): unknown {
   if (value === null || value === undefined) {
     return value;
   }
@@ -125,7 +223,7 @@ function convertTimestampsInValue(value: any, field?: any): any {
       const match = childType.match(/Some\("([^"]+)"\)/);
       const hasTimezone = match !== null;
 
-      return value.map((item: any) => {
+      return value.map((item: unknown) => {
         if (typeof item === 'string') {
           let isoString = item;
           // Remove milliseconds if .000
@@ -142,26 +240,28 @@ function convertTimestampsInValue(value: any, field?: any): any {
     }
   }
 
-  // Handle objects (Structs)
-  if (typeof value === 'object' && !Array.isArray(value) && field?.children) {
-    const converted: any = {};
+  // Handle objects (Structs). `value` is not null here, so isRecord is the
+  // `typeof value === 'object'` check.
+  if (isRecord(value) && !Array.isArray(value) && field?.children) {
+    const converted: Record<string, unknown> = {};
     let hasChanges = false;
 
     for (const key in value) {
-      const childField = field.children.find((f: any) => f.name === key);
+      const childField = field.children.find((f) => f.name === key);
       if (childField) {
         const childType =
           typeof childField.data_type === 'string' ? childField.data_type : '';
+        const cell = value[key];
 
         if (
           (childType.startsWith('Timestamp') || childType.startsWith('Date')) &&
-          typeof value[key] === 'string'
+          typeof cell === 'string'
         ) {
           // Parse timezone from data_type string
           const match = childType.match(/Some\("([^"]+)"\)/);
           const hasTimezone = match !== null;
 
-          let isoString = value[key];
+          let isoString = cell;
           // Remove milliseconds if .000
           isoString = isoString.replace(/\.000Z$/, '');
           isoString = isoString.replace(/\.000$/, '');
@@ -186,9 +286,23 @@ function convertTimestampsInValue(value: any, field?: any): any {
 }
 
 /**
+ * Duck-typed Arrow Vector check: `toArray` and `get` methods and a numeric
+ * `length`, which distinguish a Vector from a regular object.
+ */
+function isVectorLike(value: object): boolean {
+  const candidate: { toArray?: unknown; length?: unknown; get?: unknown } =
+    value;
+  return (
+    typeof candidate.toArray === 'function' &&
+    typeof candidate.length === 'number' &&
+    typeof candidate.get === 'function'
+  );
+}
+
+/**
  * Helper function to recursively convert Arrow structures to plain JavaScript
  */
-function convertArrowValue(value: any, field?: any): any {
+function convertArrowValue(value: unknown, field?: ConvertibleField): unknown {
   if (value === null || value === undefined) {
     return value;
   }
@@ -225,32 +339,30 @@ function convertArrowValue(value: any, field?: any): any {
 
   // Check if it's an Arrow Vector (has toArray method and length property)
   // Arrow Vectors have specific characteristics that distinguish them from regular objects
-  if (
-    typeof value === 'object' &&
-    typeof value.toArray === 'function' &&
-    typeof value.length === 'number' &&
-    typeof value.get === 'function'
-  ) {
+  if (typeof value === 'object' && isVectorLike(value)) {
     // Convert Arrow Vector to JavaScript array. Iterate it rather than call
     // toArray(): for numeric children toArray() returns the raw value
     // buffer, which ignores the null bitmap (a null element would read as 0).
     const arr = Array.from(value as Iterable<unknown>);
     // Pass field.type.children[0] for list element types
     const childField = field?.type?.children?.[0];
-    return arr.map((item: any) => convertArrowValue(item, childField));
+    return arr.map((item) => convertArrowValue(item, childField));
   }
 
   // Handle plain objects recursively (for Struct types)
-  // Only convert if it's a plain object, not Date or other built-in types
+  // Only convert if it's a plain object, not Date or other built-in types.
+  // `value` is not null here, so isRecord is the `typeof` object check.
   if (
-    typeof value === 'object' &&
+    isRecord(value) &&
     value.constructor === Object &&
     !Array.isArray(value)
   ) {
-    const converted: any = {};
+    const converted: Record<string, unknown> = {};
     // Get field mapping for struct children
     const fieldMap = field?.type?.children
-      ? new Map(field.type.children.map((f: any) => [f.name, f]))
+      ? new Map(
+          field.type.children.map((f): [string, ArrowFieldLike] => [f.name, f]),
+        )
       : null;
 
     for (const key in value) {
@@ -322,44 +434,65 @@ function describeMalformedConnection(entry: unknown): string | undefined {
 }
 
 /**
- * JSON-friendly value of an Arrow decimal: a number when a double holds it
- * exactly, otherwise its exact decimal text (so digits are never rounded).
+ * An Arrow decimal cell: a DecimalBigNum, which holds the decimal's unscaled
+ * value as 32-bit words and prints it with `toString()`.
  */
-function decimalToJsValue(value: any, scale: number): number | string {
-  return decimalJsValue(
-    unscaledToDecimalText(wordsToUnscaled(value as ArrayLike<number>), scale),
+interface DecimalBigNum extends ArrayLike<number> {
+  toString(): string;
+}
+
+function isDecimalBigNum(value: unknown): value is DecimalBigNum {
+  return (
+    value !== null &&
+    value !== undefined &&
+    value.constructor?.name === 'DecimalBigNum'
   );
 }
 
+/**
+ * JSON-friendly value of an Arrow decimal: a number when a double holds it
+ * exactly, otherwise its exact decimal text (so digits are never rounded).
+ */
+function decimalToJsValue(
+  value: DecimalBigNum,
+  scale: number,
+): number | string {
+  return decimalJsValue(unscaledToDecimalText(wordsToUnscaled(value), scale));
+}
+
 function wrapTableForDecimalConversion(table: Table): Table {
-  const originalToArray = table.toArray.bind(table);
+  const target: ConvertibleTable = table;
+  const originalToArray = target.toArray.bind(target);
 
   // Override toArray to convert special types
-  (table as any).toArray = function () {
+  target.toArray = function () {
     const rows = originalToArray();
 
     // Use original schema if available (from jsonToArrowTable)
-    const originalSchema = (table as any)._originalSchema;
+    const originalSchema = target._originalSchema;
+
+    // Arrow fields, as the conversions below read them
+    const arrowFields: ArrowFieldLike[] = table.schema.fields;
 
     // Check which fields need conversion
-    const decimalFields = table.schema.fields.filter((f) =>
+    const decimalFields = arrowFields.filter((f) =>
       f.type.toString().startsWith('Decimal'),
     );
 
     // For timestamp fields, use original schema metadata if available
-    let timestampFields: any[];
+    let timestampFields: ArrowFieldLike[];
     if (originalSchema && Array.isArray(originalSchema)) {
       timestampFields = originalSchema
-        .filter((f: any) => {
+        .filter((f): f is JsonSchemaField & { readonly data_type: string } => {
           const dataType = typeof f.data_type === 'string' ? f.data_type : '';
           return (
             dataType.startsWith('Timestamp') || dataType.startsWith('Date')
           );
         })
-        .map((f: any) => {
+        .map((f) => {
           // Parse timezone from data_type string like "Timestamp(Nanosecond, Some("UTC"))"
           const dataType = f.data_type;
-          let timezone = null;
+          let timezone: string | null = null;
           if (typeof dataType === 'string') {
             const match = dataType.match(/Some\("([^"]+)"\)/);
             if (match) {
@@ -375,7 +508,7 @@ function wrapTableForDecimalConversion(table: Table): Table {
           };
         });
     } else {
-      timestampFields = table.schema.fields.filter(
+      timestampFields = arrowFields.filter(
         (f) =>
           f.type.toString().startsWith('Timestamp') ||
           f.type.toString().startsWith('Date'),
@@ -383,24 +516,24 @@ function wrapTableForDecimalConversion(table: Table): Table {
     }
 
     // For list/struct fields, use original schema if available
-    let listFields: any[];
-    let structFields: any[];
+    let listFields: ConvertibleField[];
+    let structFields: ConvertibleField[];
 
     if (originalSchema && Array.isArray(originalSchema)) {
-      listFields = originalSchema.filter((f: any) => {
+      listFields = originalSchema.filter((f) => {
         const dataType = typeof f.data_type === 'string' ? f.data_type : '';
         return dataType === 'List' || dataType.startsWith('List<');
       });
-      structFields = originalSchema.filter((f: any) => {
+      structFields = originalSchema.filter((f) => {
         const dataType = typeof f.data_type === 'string' ? f.data_type : '';
         return dataType === 'Struct' || dataType.startsWith('Struct<');
       });
     } else {
-      listFields = table.schema.fields.filter(
+      listFields = arrowFields.filter(
         (f) =>
           f.type.toString().startsWith('List<') || f.type.toString() === 'List',
       );
-      structFields = table.schema.fields.filter(
+      structFields = arrowFields.filter(
         (f) =>
           f.type.toString().startsWith('Struct<') ||
           f.type.toString() === 'Struct',
@@ -418,7 +551,7 @@ function wrapTableForDecimalConversion(table: Table): Table {
     }
 
     // Process rows only if we have fields that need conversion
-    return rows.map((row: any) => {
+    return rows.map((row) => {
       let hasConversions = false;
       let convertedRow = row;
 
@@ -433,18 +566,14 @@ function wrapTableForDecimalConversion(table: Table): Table {
       // Convert decimal values
       for (const field of decimalFields) {
         const value = row[field.name];
-        if (
-          value !== null &&
-          value !== undefined &&
-          value.constructor?.name === 'DecimalBigNum'
-        ) {
+        if (isDecimalBigNum(value)) {
           ensureConvertedRow();
           try {
             convertedRow[field.name] = decimalToJsValue(
               value,
               field.type.scale || 0,
             );
-          } catch (error) {
+          } catch {
             convertedRow[field.name] = value.toString();
           }
         }
@@ -499,7 +628,7 @@ function wrapTableForDecimalConversion(table: Table): Table {
         if (value !== null && value !== undefined) {
           // Find corresponding field in original schema
           const originalField = originalSchema?.find(
-            (f: any) => f.name === field.name,
+            (f) => f.name === field.name,
           );
 
           // If value is a JSON string, parse it first, convert timestamps, then stringify back
@@ -507,7 +636,7 @@ function wrapTableForDecimalConversion(table: Table): Table {
             try {
               // Lossless parse/serialize: Int64 values kept as JSON text
               // must not be rounded by this round trip.
-              const parsed = parseJsonLossless(value);
+              const parsed: unknown = parseJsonLossless(value);
               const converted = convertTimestampsInValue(parsed, originalField);
               // Always update if we successfully parsed and converted
               const shouldUpdate =
@@ -516,7 +645,7 @@ function wrapTableForDecimalConversion(table: Table): Table {
                 ensureConvertedRow();
                 convertedRow[field.name] = stringifyValue(converted);
               }
-            } catch (e) {
+            } catch {
               // Not valid JSON, keep as-is
             }
           } else if (
@@ -903,7 +1032,7 @@ export class SpiceClient {
   /**
    * Extracts the value from a Param object or returns the value directly
    */
-  private extractParamValue(val: any): any {
+  private extractParamValue(val: unknown): unknown {
     // Handle Param objects
     if (val instanceof Param) {
       return val.value;
@@ -920,7 +1049,7 @@ export class SpiceClient {
    */
   private convertParametersForHttp(
     parameters?: QueryParameters,
-  ): any[] | Record<string, any> {
+  ): unknown[] | Record<string, unknown> {
     if (!parameters) {
       return [];
     }
@@ -934,30 +1063,22 @@ export class SpiceClient {
         // bigint stays a bigint so it serializes as an exact JSON integer (Int64),
         // matching Flight, instead of a string the runtime would bind as Utf8.
         // Check if it's a Buffer-like object (has toString method and type property)
-        if (
-          extractedVal &&
-          typeof (extractedVal as any).toString === 'function' &&
-          (extractedVal as any).type === 'Buffer'
-        ) {
-          return (extractedVal as any).toString('base64');
+        if (isBufferLike(extractedVal)) {
+          return extractedVal.toString('base64');
         }
         return extractedVal;
       });
     } else {
       // Named parameters - the runtime expects a plain JSON object map
       // ({"name": value}); nested objects such as [{name, value}] are rejected
-      const converted: Record<string, any> = {};
+      const converted: Record<string, unknown> = {};
       for (const [name, value] of Object.entries(parameters)) {
         const extractedValue = this.extractParamValue(value);
-        let serializedValue: any = extractedValue;
+        let serializedValue: unknown = extractedValue;
         if (extractedValue instanceof Date)
           serializedValue = extractedValue.toISOString();
-        else if (
-          extractedValue &&
-          typeof (extractedValue as any).toString === 'function' &&
-          (extractedValue as any).type === 'Buffer'
-        ) {
-          serializedValue = (extractedValue as any).toString('base64');
+        else if (isBufferLike(extractedValue)) {
+          serializedValue = extractedValue.toString('base64');
         }
         converted[name] = serializedValue;
       }
@@ -1064,84 +1185,81 @@ export class SpiceClient {
 
     signal?.throwIfAborted();
 
-    try {
-      const resultStream = await this._grpcClient.executeQuery(
-        queryText,
-        parameters,
-        headers,
-      );
+    const resultStream = await this._grpcClient.executeQuery(
+      queryText,
+      parameters,
+      headers,
+    );
 
-      // indicates that data has been partially or fully sent
-      let isDataAlreadySent = false;
+    // indicates that data has been partially or fully sent
+    let isDataAlreadySent = false;
 
-      let schema: Buffer | undefined;
-      const chunks: Buffer[] = [];
+    let schema: Buffer | undefined;
+    const chunks: Buffer[] = [];
 
-      resultStream.on('data', (response: FlightData) => {
-        const ipcMessage = getIpcMessage(response);
-        chunks.push(ipcMessage);
-        if (!schema) {
-          schema = ipcMessage;
-        } else if (onData) {
-          isDataAlreadySent = true;
-          const chunkTable = wrapTableForDecimalConversion(
-            tableFromIPC([schema, ipcMessage]),
-          );
-          onData(chunkTable);
+    resultStream.on('data', (response: FlightData) => {
+      const ipcMessage = getIpcMessage(response);
+      chunks.push(ipcMessage);
+      if (!schema) {
+        schema = ipcMessage;
+      } else if (onData) {
+        isDataAlreadySent = true;
+        const chunkTable = wrapTableForDecimalConversion(
+          tableFromIPC([schema, ipcMessage]),
+        );
+        onData(chunkTable);
+      }
+    });
+
+    return new Promise((resolve, reject) => {
+      // Cancelling makes the call emit CANCELLED. Reject with the caller's
+      // own abort reason instead — the DOM convention for an abortable API —
+      // and settle as soon as the abort fires rather than waiting for gRPC.
+      let aborted = false;
+      let stopListening = () => {};
+
+      if (signal) {
+        const abortSignal = signal;
+        const onAbort = () => {
+          aborted = true;
+          stopListening();
+          // Stop reading, then ask the runtime to stop executing. Dropping
+          // the stream alone leaves the query running server-side.
+          (resultStream as { cancel?: () => void }).cancel?.();
+          void this.cancelFlightQuery(queryText);
+          // The DOM convention is to reject with the signal's reason
+          // verbatim, and a caller may abort with any value at all.
+          // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
+          reject(abortSignal.reason);
+        };
+        abortSignal.addEventListener('abort', onAbort, { once: true });
+        // `{ once: true }` alone leaks the listener on the success path, and
+        // a caller's long-lived signal keeps it alive.
+        stopListening = () => abortSignal.removeEventListener('abort', onAbort);
+      }
+
+      resultStream.on('status', (_response: FlightStatus) => {
+        stopListening();
+        if (aborted) {
+          return;
         }
+        const table = wrapTableForDecimalConversion(tableFromIPC(chunks));
+        resolve(table);
       });
 
-      return new Promise((resolve, reject) => {
-        // Cancelling makes the call emit CANCELLED. Reject with the caller's
-        // own abort reason instead — the DOM convention for an abortable API —
-        // and settle as soon as the abort fires rather than waiting for gRPC.
-        let aborted = false;
-        let stopListening = () => {};
-
-        if (signal) {
-          const abortSignal = signal;
-          const onAbort = () => {
-            aborted = true;
-            stopListening();
-            // Stop reading, then ask the runtime to stop executing. Dropping
-            // the stream alone leaves the query running server-side.
-            (resultStream as { cancel?: () => void }).cancel?.();
-            void this.cancelFlightQuery(queryText);
-            // The DOM convention is to reject with the signal's reason
-            // verbatim, and a caller may abort with any value at all.
-            // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
-            reject(abortSignal.reason);
-          };
-          abortSignal.addEventListener('abort', onAbort, { once: true });
-          // `{ once: true }` alone leaks the listener on the success path, and
-          // a caller's long-lived signal keeps it alive.
-          stopListening = () =>
-            abortSignal.removeEventListener('abort', onAbort);
+      // A gRPC call stream emits 'error' with a ServiceError, an Error
+      // carrying the status code the retry policy reads.
+      resultStream.on('error', (err: Error) => {
+        stopListening();
+        if (aborted) {
+          return;
         }
-
-        resultStream.on('status', (_response: FlightStatus) => {
-          stopListening();
-          if (aborted) {
-            return;
-          }
-          const table = wrapTableForDecimalConversion(tableFromIPC(chunks));
-          resolve(table);
-        });
-
-        resultStream.on('error', (err: any) => {
-          stopListening();
-          if (aborted) {
-            return;
-          }
-          if (isDataAlreadySent) {
-            this._retry.dontRetry(err);
-          }
-          reject(err);
-        });
+        if (isDataAlreadySent) {
+          this._retry.dontRetry(err);
+        }
+        reject(err);
       });
-    } catch (error) {
-      throw error;
-    }
+    });
   }
 
   /**
@@ -1269,13 +1387,18 @@ export class SpiceClient {
     // The body is already buffered, so parse every chunk first: the column
     // types (e.g. Int64 for integers outside ±(2^53-1)) are then decided once
     // for the whole result, and every streamed chunk shares one schema.
-    const chunks: any[][] = [];
-    let schema: any[] = [];
+    const chunks: SqlV1JsonResponse['data'][] = [];
+    let schema: ReturnType<typeof normalizeSchema> = [];
 
     for (const line of lines) {
       try {
         // Lossless: Int64 values outside ±(2^53-1) stay exact (bigint).
-        const jsonData = parseJsonLossless(line, 'bigint', false, true);
+        const jsonData: unknown = parseJsonLossless(
+          line,
+          'bigint',
+          false,
+          true,
+        );
         const sqlV1 = convertToSqlV1Format(jsonData, isSpiceAI);
 
         // Extract schema from first response
@@ -1288,7 +1411,7 @@ export class SpiceClient {
         }
       } catch (parseError) {
         this._logger.warn(
-          `[spice.js] Failed to parse JSON line: ${parseError}`,
+          `[spice.js] Failed to parse JSON line: ${String(parseError)}`,
         );
       }
     }
@@ -1319,7 +1442,7 @@ export class SpiceClient {
   ): Table {
     try {
       // Lossless: Int64 values outside ±(2^53-1) stay exact (bigint).
-      const jsonData = parseJsonLossless(body, 'bigint', false, true);
+      const jsonData: unknown = parseJsonLossless(body, 'bigint', false, true);
       const sqlV1 = convertToSqlV1Format(jsonData, isSpiceAI);
       const schema = normalizeSchema(sqlV1.schema);
       const rows = sqlV1.data;
@@ -1336,6 +1459,7 @@ export class SpiceClient {
         `Failed to parse query response: ${
           error instanceof Error ? error.message : 'Unknown error'
         }`,
+        { cause: error },
       );
     }
   }
@@ -1665,17 +1789,20 @@ export class SpiceClient {
 
     if (useGrpc) {
       // gRPC/Arrow mode: Use Arrow and convert to JSON
-      const allRows: any[] = [];
-      let schema: any = null;
-      let fields: any[] = [];
+      const allRows: Record<string, unknown>[] = [];
+      let schema: {
+        fields: ReturnType<typeof jsonResponseFields>;
+      } | null = null;
+      let fields: ArrowFieldLike[] = [];
       // From HTTP→Arrow tables (Flight→HTTP fallback); used to normalize
       // restored JSON-text columns the same way direct HTTP sqlJson() does.
-      let originalSchema: any[] | undefined;
+      let originalSchema: JsonSchemaField[] | undefined;
 
       await this.sql(
         queryText,
         { signal },
         (table) => {
+          const convertible: ConvertibleTable = table;
           // Capture schema from first chunk
           if (!schema) {
             // HTTP-fallback JSON-text columns advertise their declared
@@ -1685,12 +1812,15 @@ export class SpiceClient {
             };
             fields = table.schema.fields;
           }
-          if (originalSchema === undefined && (table as any)._originalSchema) {
-            originalSchema = (table as any)._originalSchema;
+          if (originalSchema === undefined && convertible._originalSchema) {
+            originalSchema = convertible._originalSchema;
           }
 
           // Helper function to recursively convert values, handling nested structures
-          const convertValue = (value: any, field: any): any => {
+          const convertValue = (
+            value: unknown,
+            field: ArrowFieldLike,
+          ): unknown => {
             // Handle null/undefined
             if (value === null || value === undefined) {
               return value;
@@ -1702,15 +1832,12 @@ export class SpiceClient {
 
             // Handle Apache Arrow Decimal types (DecimalBigNum)
             // These need to be converted using their scale factor
-            if (
-              typeStr.startsWith('Decimal') &&
-              value.constructor?.name === 'DecimalBigNum'
-            ) {
+            if (typeStr.startsWith('Decimal') && isDecimalBigNum(value)) {
               try {
                 // Apply the scale to get the actual decimal value (exact text
                 // when a double cannot hold it)
                 return decimalToJsValue(value, field.type.scale || 0);
-              } catch (error) {
+              } catch {
                 // If conversion fails, return as string
                 return value.toString();
               }
@@ -1772,16 +1899,17 @@ export class SpiceClient {
               const childField = field.type.children[0];
               // Iterate the Vector, not toArray(): for numeric children
               // toArray() returns the raw value buffer, which ignores the
-              // null bitmap (a null element would read as 0).
-              const items: any[] = isListVector
-                ? Array.from(value)
-                : (value as any[]);
+              // null bitmap (a null element would read as 0). Here a Vector
+              // is exactly the isListVector case; otherwise it is an array.
+              const items: unknown[] =
+                value instanceof Vector ? Array.from(value) : value;
               return items.map((item) => convertValue(item, childField));
             }
 
-            // Handle objects (from Struct types) - recursively process fields
-            if (typeof value === 'object' && field.type.children) {
-              const result: any = {};
+            // Handle objects (from Struct types) - recursively process fields.
+            // `value` is not null here, so isRecord is the `typeof` check.
+            if (isRecord(value) && field.type.children) {
+              const result: Record<string, unknown> = {};
               for (const childField of field.type.children) {
                 if (childField.name in value) {
                   result[childField.name] = convertValue(
@@ -1799,16 +1927,21 @@ export class SpiceClient {
 
           // Use toArray() to properly convert Arrow values to JavaScript objects
           // This handles Decimal types and other special Arrow representations correctly
-          const rows = table.toArray();
+          const rows = convertible.toArray();
           // Columns an HTTP fallback kept as exact JSON text: restore them
           // (bigint leaves) then normalize with _originalSchema below.
           const jsonTextColumns = jsonTextColumnsOf(table);
 
           // Optimize: Create a field map once per chunk instead of per row
-          const fieldMap = new Map(fields.map((field) => [field.name, field]));
+          const fieldMap = new Map(
+            fields.map((field): [string, ArrowFieldLike] => [
+              field.name,
+              field,
+            ]),
+          );
 
           for (const row of rows) {
-            const convertedRow: any = {};
+            const convertedRow: Record<string, unknown> = {};
 
             // Apply conversions based on schema information
             for (const columnName in row) {
@@ -1895,7 +2028,7 @@ export class SpiceClient {
         'bigint',
         false,
         true,
-      );
+      ) as SqlV1Body;
       const executionTime = Date.now() - startTime;
 
       // Process timestamps in the data to match sql() behavior
@@ -1903,12 +2036,14 @@ export class SpiceClient {
       // Declared Float/Decimal fields keep numbers; other unsafe integers
       // become exact strings. normalizeSchema accepts {fields} and bare
       // array schemas (incl. legacy type.name declarations).
+      // It returns the rows it is given, each an array or an object.
       const data = normalizeUnsafeIntegers(
         normalizeSchema(schema),
         jsonData.data || jsonData.rows || [],
-      ); // Find timestamp and date fields in the schema
-      const timestampFields = (schema.fields || []).filter((f: any) => {
-        const dataType = f.data_type;
+      ) as SqlJsonRow[]; // Find timestamp and date fields in the schema
+      const timestampFields = (schema.fields || []).filter((f) => {
+        // Read as unknown: the runtime may send the serde object form.
+        const dataType: unknown = f.data_type;
         if (typeof dataType === 'string') {
           return (
             dataType.startsWith('Timestamp') || dataType.startsWith('Date')
@@ -1920,16 +2055,16 @@ export class SpiceClient {
       });
 
       // Process each row to convert timestamps
-      const processedData = data.map((row: any) => {
+      const processedData = data.map((row) => {
         // Handle array-based rows (preserve array format)
         if (Array.isArray(row)) {
           // For array-based rows, create a map of field index to field metadata
-          const fieldByIndex = new Map<number, any>();
-          (schema.fields || []).forEach((field: any, index: number) => {
+          const fieldByIndex = new Map<number, SchemaField>();
+          (schema.fields || []).forEach((field, index) => {
             fieldByIndex.set(index, field);
           });
 
-          return row.map((value: any, index: number) => {
+          return row.map((value, index) => {
             const field = fieldByIndex.get(index);
             if (
               field &&
@@ -1937,7 +2072,8 @@ export class SpiceClient {
               value !== undefined &&
               typeof value === 'string'
             ) {
-              const dataType = field.data_type;
+              // Read as unknown: the runtime may send the serde object form.
+              const dataType: unknown = field.data_type;
               // Check if this is a timestamp/date field
               let isTimestamp = false;
               if (typeof dataType === 'string') {
@@ -1958,7 +2094,8 @@ export class SpiceClient {
                   typeof dataType === 'object' &&
                   'Timestamp' in dataType
                 ) {
-                  hasTimezone = dataType.Timestamp[1] !== null;
+                  hasTimezone =
+                    (dataType.Timestamp as SerdeTimestamp)[1] !== null;
                 }
 
                 // Process the timestamp string
@@ -1981,7 +2118,7 @@ export class SpiceClient {
         }
 
         // Handle object-based rows
-        const processedRow: any = { ...row };
+        const processedRow: Record<string, unknown> = { ...row };
 
         for (const field of timestampFields) {
           const value = row[field.name];
@@ -1992,7 +2129,8 @@ export class SpiceClient {
           ) {
             // Determine if field has timezone
             let hasTimezone = false;
-            const dataType = field.data_type;
+            // Read as unknown: the runtime may send the serde object form.
+            const dataType: unknown = field.data_type;
 
             if (typeof dataType === 'string') {
               // Parse timezone from string like "Timestamp(Nanosecond, Some("UTC"))"
@@ -2003,7 +2141,7 @@ export class SpiceClient {
               'Timestamp' in dataType
             ) {
               // Parse from object format like { Timestamp: ['Millisecond', 'UTC'] }
-              hasTimezone = dataType.Timestamp[1] !== null;
+              hasTimezone = (dataType.Timestamp as SerdeTimestamp)[1] !== null;
             }
 
             // Process the timestamp string
@@ -2068,7 +2206,7 @@ export class SpiceClient {
       );
     }
 
-    const result = await response.json();
+    const result: unknown = await response.json();
     return normalizeNsqlResponse(result);
   }
 
@@ -2208,7 +2346,7 @@ export class SpiceClient {
       );
     }
 
-    return await response.json();
+    return (await response.json()) as RefreshAccelerationResponse;
   }
 
   /**
@@ -2388,7 +2526,7 @@ export class SpiceClient {
       }
       const text = await response.text();
       return text.trim().toLowerCase() === 'ready';
-    } catch (error) {
+    } catch {
       return false;
     }
   }
@@ -2426,7 +2564,7 @@ export class SpiceClient {
       }
       const text = await response.text();
       return text.trim().toLowerCase() === 'ok';
-    } catch (error) {
+    } catch {
       return false;
     }
   }
@@ -2497,19 +2635,19 @@ export class SpiceClient {
  * JSON (strings and keys), so no caller-supplied text can collide with it.
  */
 export function stringifyWithBigInt(value: unknown): string {
-  const plain = JSON.stringify(value, (_key, v) =>
+  const plain = JSON.stringify(value, (_key: string, v: unknown) =>
     typeof v === 'bigint' ? v.toString() : v,
   );
   let token: string;
   do {
     token = `__spice_bigint_${Math.random().toString(36).slice(2)}__`;
   } while (plain.includes(token));
-  const json = JSON.stringify(value, (_key, v) =>
+  const json = JSON.stringify(value, (_key: string, v: unknown) =>
     typeof v === 'bigint' ? `${token}${v.toString()}` : v,
   );
   return json.replace(
     new RegExp(`"${token}(-?\\d+)"`, 'g'),
-    (_m, digits) => digits,
+    (_m: string, digits: string) => digits,
   );
 }
 
