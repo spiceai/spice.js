@@ -316,7 +316,8 @@ export interface CancelActiveQueryResponse {
 
 // Legacy interface for backward compatibility
 /** @deprecated Use RefreshAccelerationOptions instead */
-export type RefreshOverrides = RefreshAccelerationOptions;
+// eslint-disable-next-line @typescript-eslint/no-empty-object-type -- public API: stays an interface so callers' declaration merging keeps working
+export interface RefreshOverrides extends RefreshAccelerationOptions {}
 
 /**
  * Options for listing async query jobs.
