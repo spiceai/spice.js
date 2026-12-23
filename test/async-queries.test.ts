@@ -2,7 +2,7 @@
  * Unit tests for SpiceClient.query()/queryWithParams() (async queries) and AsyncQuery.
  */
 
-import { SpiceClient } from '../src';
+import { Param, SpiceClient } from '../src';
 import type { AsyncQuery } from '../src';
 
 const mockFetch = jest.fn();
@@ -66,6 +66,53 @@ describe('SpiceClient.query() (async submit)', () => {
     const callArgs = mockFetch.mock.calls[0];
     const body = JSON.parse(callArgs[1].body);
     expect(body).toEqual({ sql: 'SELECT * FROM t WHERE id = $1', parameters: [123] });
+  });
+
+  // The runtime binds only JSON scalars (null, bool, number, string) for
+  // /v1/queries parameters, the same as for /v1/sql, so the async path must
+  // encode values the way sql()'s HTTP path does.
+  const pendingResponse = {
+    ok: true,
+    status: 202,
+    json: async () => ({
+      query_id: 'q-3',
+      status: 'PENDING',
+      status_url: '/x',
+      results_url: '/y',
+    }),
+  };
+
+  it('sends a bigint parameter as an exact JSON integer', async () => {
+    mockFetch.mockResolvedValue(pendingResponse);
+
+    await client.queryWithParams('SELECT $1', [9007199254740993n]);
+
+    const body: string = mockFetch.mock.calls[0][1].body;
+    expect(body).toBe('{"sql":"SELECT $1","parameters":[9007199254740993]}');
+  });
+
+  it('sends Param values, not Param objects, for positional parameters', async () => {
+    mockFetch.mockResolvedValue(pendingResponse);
+
+    await client.query('SELECT $1, $2, $3', {
+      parameters: [
+        Param.int64(5),
+        Param.string('a'),
+        Param.timestamp(new Date('2024-01-02T03:04:05.000Z')),
+      ],
+    });
+
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body.parameters).toEqual([5, 'a', '2024-01-02T03:04:05.000Z']);
+  });
+
+  it('sends Param values, not Param objects, for named parameters', async () => {
+    mockFetch.mockResolvedValue(pendingResponse);
+
+    await client.queryWithParams('SELECT $id', { id: Param.int64(7n) });
+
+    const body: string = mockFetch.mock.calls[0][1].body;
+    expect(body).toBe('{"sql":"SELECT $id","parameters":{"id":7}}');
   });
 
   it('should throw if query text is empty, without making a request', async () => {

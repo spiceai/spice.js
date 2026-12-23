@@ -1583,18 +1583,25 @@ export class SpiceClient {
       throw new Error('query text is required for query operation');
     }
 
-    const request: { sql: string; parameters?: QueryParameters } = {
+    // The runtime binds /v1/queries parameters exactly as it binds /v1/sql's
+    // (JSON scalars only), so encode them the way the sql() HTTP path does:
+    // Param values unwrapped, Dates as ISO strings, binary as base64, and
+    // bigints as exact integers.
+    const request: {
+      sql: string;
+      parameters?: unknown[] | Record<string, unknown>;
+    } = {
       sql: queryText,
     };
     if (parameters !== undefined) {
-      request.parameters = parameters;
+      request.parameters = this.convertParametersForHttp(parameters);
     }
 
     const response = await this.fetchInternal(
       'POST',
       '/v1/queries',
       undefined,
-      JSON.stringify(request),
+      stringifyWithBigInt(request),
     );
 
     if (response.status === 503) {
