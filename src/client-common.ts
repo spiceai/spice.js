@@ -805,6 +805,14 @@ export class SpiceClient {
     return undefined;
   }
 
+  private static withoutTrailingSlashes(url: string): string {
+    let end = url.length;
+    while (end > 0 && url[end - 1] === '/') {
+      end--;
+    }
+    return url.slice(0, end);
+  }
+
   /** The Flight endpoint belonging with an HTTP endpoint. */
   private static pairedFlightUrlFor(httpUrl: string): string | undefined {
     const hostname = SpiceClient.urlHostname(httpUrl);
@@ -894,10 +902,11 @@ export class SpiceClient {
         ? SpiceClient.DEFAULT_CLOUD_FLIGHT
         : SpiceClient.DEFAULT_LOCAL_FLIGHT;
 
-      this._httpUrl =
+      this._httpUrl = SpiceClient.withoutTrailingSlashes(
         httpUrl ||
-        (flightUrl ? SpiceClient.pairedHttpUrlFor(flightUrl) : undefined) ||
-        fallbackHttpUrl;
+          (flightUrl ? SpiceClient.pairedHttpUrlFor(flightUrl) : undefined) ||
+          fallbackHttpUrl,
+      );
       this._flightUrl =
         flightUrl ||
         (httpUrl ? SpiceClient.pairedFlightUrlFor(httpUrl) : undefined) ||
