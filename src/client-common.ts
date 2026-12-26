@@ -1931,10 +1931,14 @@ export class SpiceClient {
               const result: Record<string, unknown> = {};
               for (const entry of value) {
                 if (Array.isArray(entry) && entry.length === 2) {
-                  result[String(entry[0])] = convertValue(
-                    entry[1],
-                    mapEntryFields[1],
-                  );
+                  // An own property even for a key such as `__proto__`, as
+                  // JSON.parse gives the same map over HTTP.
+                  Object.defineProperty(result, String(entry[0]), {
+                    value: convertValue(entry[1], mapEntryFields[1]),
+                    enumerable: true,
+                    writable: true,
+                    configurable: true,
+                  });
                 }
               }
               return result;

@@ -97,6 +97,24 @@ describe('sqlJson() nested Arrow types over Flight', () => {
     expect(result.data).toEqual([{ m: { a: 1 } }, { m: { b: 2, c: null } }]);
   });
 
+  it('keeps a Map key named __proto__ as an own property', async () => {
+    const table = new Table({
+      m: vectorFromArray(
+        [new Map([['__proto__', [1.5]]])],
+        mapOf(new List(float32)),
+      ),
+    });
+
+    const result = await sqlJsonOver(table);
+    const cell = (result.data[0] as { m: Record<string, unknown> }).m;
+
+    expect(Object.getPrototypeOf(cell)).toBe(Object.prototype);
+    expect(Object.getOwnPropertyDescriptor(cell, '__proto__')?.value).toEqual([
+      1.5,
+    ]);
+    expect(JSON.stringify(cell)).toBe('{"__proto__":[1.5]}');
+  });
+
   it('converts the values nested inside FixedSizeList and Map cells', async () => {
     const table = new Table({
       v: vectorFromArray(
