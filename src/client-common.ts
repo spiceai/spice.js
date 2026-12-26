@@ -143,6 +143,14 @@ interface SqlV1Body {
 /** A row of a `/v1/sql` JSON body: an object keyed by column, or an array. */
 type SqlJsonRow = Record<string, unknown> | unknown[];
 
+function isIterable(value: unknown): value is Iterable<unknown> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof Reflect.get(value, Symbol.iterator) === 'function'
+  );
+}
+
 /**
  * True for any non-null object, whose properties can then be read by name.
  */
@@ -1893,11 +1901,10 @@ export class SpiceClient {
               return value.toString();
             }
 
-            // Handle arrays (from List types) - recursively process elements.
-            // An unwrapped table (e.g. an HTTP fallback chunk) yields List
-            // cells as Arrow Vectors rather than arrays.
-            const isListVector =
-              value instanceof Vector && typeStr.startsWith('List');
+            // Handle arrays (from List, LargeList and FixedSizeList types) -
+            // recursively process elements. A list cell arrives as an Arrow
+            // Vector, or as an array once an earlier step has unwrapped it.
+            const isListVector = value instanceof Vector;
             if (
               (Array.isArray(value) || isListVector) &&
               field.type.children &&
@@ -1911,6 +1918,26 @@ export class SpiceClient {
               const items: unknown[] =
                 value instanceof Vector ? Array.from(value) : value;
               return items.map((item) => convertValue(item, childField));
+            }
+
+            // Handle Map types: a cell iterates as [key, value] pairs, and
+            // its type is Map<entries: Struct<key, value>>.
+            const mapEntryFields = field.type.children?.[0]?.type.children;
+            if (
+              typeStr.startsWith('Map<') &&
+              mapEntryFields?.length === 2 &&
+              isIterable(value)
+            ) {
+              const result: Record<string, unknown> = {};
+              for (const entry of value) {
+                if (Array.isArray(entry) && entry.length === 2) {
+                  result[String(entry[0])] = convertValue(
+                    entry[1],
+                    mapEntryFields[1],
+                  );
+                }
+              }
+              return result;
             }
 
             // Handle objects (from Struct types) - recursively process fields.
