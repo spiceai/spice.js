@@ -1074,7 +1074,9 @@ export class SpiceClient {
       const converted: Record<string, unknown> = {};
       for (const [name, value] of Object.entries(parameters)) {
         const extractedValue = this.extractParamValue(value);
-        let serializedValue: unknown = extractedValue;
+        // JSON.stringify drops a key whose value is undefined, and the runtime
+        // then finds no value for the placeholder. Send NULL, as Flight does.
+        let serializedValue: unknown = extractedValue ?? null;
         if (extractedValue instanceof Date)
           serializedValue = extractedValue.toISOString();
         else if (isBufferLike(extractedValue)) {
