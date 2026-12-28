@@ -545,18 +545,19 @@ export class GrpcFlightClient {
 
       const stream = client.DoGet(ticket);
 
-      // Release the statement once the results are done with, either way.
-      const close = () => {
+      // Release the statement, then the channel, once the results are done
+      // with, either way.
+      stream.once('status', () => {
         this.doAction(
           client,
           FlightSqlActions.ClosePreparedStatement,
           encodeClosePreparedStatementRequest(handle),
-        ).catch(() => {
-          // A statement the server already dropped is not a caller-visible problem.
-        });
-      };
-      stream.once('end', close);
-      stream.once('error', close);
+        )
+          .catch(() => {
+            // A statement the server already dropped is not a caller-visible problem.
+          })
+          .finally(() => client.close());
+      });
 
       return stream;
     } catch (err) {
@@ -661,6 +662,22 @@ export class GrpcFlightClient {
 
     const client = this.createClient(meta);
 
+    // Each query has its own grpc-js client, and SpiceClient has no close()
+    // for a caller to release it with, so it is closed here once the query is
+    // over. An open client keeps its connection to the runtime.
+    try {
+      return await this.openResultStream(client, queryText, parameters);
+    } catch (err) {
+      client.close();
+      throw err;
+    }
+  }
+
+  private async openResultStream(
+    client: FlightServiceClient,
+    queryText: string,
+    parameters?: QueryParameters,
+  ): Promise<EventEmitter> {
     // Check if we have parameters to bind
     const hasParameters =
       parameters &&
@@ -694,6 +711,8 @@ export class GrpcFlightClient {
     });
 
     // DoGet returns a stream of FlightData
-    return client.DoGet(flightTicket);
+    const stream = client.DoGet(flightTicket);
+    stream.once('status', () => client.close());
+    return stream;
   }
 }
