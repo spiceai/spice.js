@@ -381,7 +381,12 @@ export class GrpcFlightClient {
     this.tlsRootCertFile = tlsRootCertFile;
     // Built before initialization starts, so an invalid setting throws from the
     // constructor rather than failing the first query.
-    this.channelOptions = buildFlightChannelOptions(channelConfig);
+    // grpc-js sends its own user-agent header and drops one set in call
+    // metadata, so the user agent reaches the server only as a channel option.
+    this.channelOptions = {
+      'grpc.primary_user_agent': userAgent,
+      ...buildFlightChannelOptions(channelConfig),
+    };
     this.initPromise = this.initialize();
   }
 
