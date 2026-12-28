@@ -1253,11 +1253,12 @@ export class SpiceClient {
         stopListening();
         (resultStream as { cancel?: () => void }).cancel?.();
         // Whatever the error looks like, running the query again would hand
-        // the callback the same data twice. A frozen error cannot be marked.
-        try {
+        // the callback the same data twice. A primitive is never retried.
+        if (
+          (typeof err === 'object' && err !== null) ||
+          typeof err === 'function'
+        ) {
           this._retry.dontRetry(err);
-        } catch {
-          // left unmarked
         }
         // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
         reject(err);

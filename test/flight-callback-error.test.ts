@@ -144,13 +144,19 @@ describe('Flight result stream failures', () => {
     ).rejects.toBe('a string');
   });
 
-  it('rejects with an error that cannot be modified', async () => {
-    const failure = Object.freeze(new Error('callback failed'));
+  it('rejects once with an error that cannot be modified', async () => {
+    const failure = Object.freeze(
+      Object.assign(new Error('callback failed'), {
+        code: grpc.status.UNAVAILABLE,
+      }),
+    );
     await expect(
       newClient().sql('SELECT v FROM t', () => {
         throw failure;
       }),
     ).rejects.toBe(failure);
+    await streamsFinished();
+    expect(doGetCalls).toBe(1);
   });
 
   it('does not run the query again for a thrown function that looks retryable', async () => {
