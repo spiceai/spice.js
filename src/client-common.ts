@@ -1244,19 +1244,20 @@ export class SpiceClient {
       }
 
       // An error thrown inside a stream listener reaches no caller: it
-      // becomes an uncaught exception. Reject with it instead, and stop a
-      // query whose results nobody is reading any more.
+      // becomes an uncaught exception. Reject with it instead, and stop
+      // reading results nobody is consuming any more.
       let abandoned = false;
       const abandon = (err: unknown) => {
         abandoned = true;
         aborted = true;
         stopListening();
         (resultStream as { cancel?: () => void }).cancel?.();
-        void this.cancelFlightQuery(queryText);
         // Whatever the error looks like, running the query again would hand
-        // the callback the same data twice.
-        if (typeof err === 'object' && err !== null) {
+        // the callback the same data twice. A frozen error cannot be marked.
+        try {
           this._retry.dontRetry(err);
+        } catch {
+          // left unmarked
         }
         // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
         reject(err);

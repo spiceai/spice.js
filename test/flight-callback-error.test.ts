@@ -143,4 +143,24 @@ describe('Flight result stream failures', () => {
       }),
     ).rejects.toBe('a string');
   });
+
+  it('rejects with an error that cannot be modified', async () => {
+    const failure = Object.freeze(new Error('callback failed'));
+    await expect(
+      newClient().sql('SELECT v FROM t', () => {
+        throw failure;
+      }),
+    ).rejects.toBe(failure);
+  });
+
+  it('does not run the query again for a thrown function that looks retryable', async () => {
+    const failure = Object.assign(() => {}, { code: grpc.status.UNAVAILABLE });
+    await expect(
+      newClient().sql('SELECT v FROM t', () => {
+        throw failure;
+      }),
+    ).rejects.toBe(failure);
+    await streamsFinished();
+    expect(doGetCalls).toBe(1);
+  });
 });
