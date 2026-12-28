@@ -32,7 +32,7 @@ Querying data is done through a `SpiceClient` object that initializes the connec
 
 - `apiKey` (string, optional): API key to authenticate with the endpoint.
 - `flightUrl` (string, optional): URL of the Flight endpoint to use (default: `127.0.0.1:50051`)
-- `httpUrl` (string, optional): URL of the HTTP endpoint to use (default: `http://127.0.0.1:8090`)
+- `httpUrl` (string, optional): URL of the HTTP endpoint to use (default: `http://127.0.0.1:8090`). A trailing slash is ignored.
 - `logging` (boolean, optional): Enable or disable logging output (default: `true`). Set to `false` to silence all library console output.
 
 The runtime serves Flight and the HTTP API as one deployment, so the two endpoints
