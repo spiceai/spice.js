@@ -1216,20 +1216,6 @@ export class SpiceClient {
     let schema: Buffer | undefined;
     const chunks: Buffer[] = [];
 
-    resultStream.on('data', (response: FlightData) => {
-      const ipcMessage = getIpcMessage(response);
-      chunks.push(ipcMessage);
-      if (!schema) {
-        schema = ipcMessage;
-      } else if (onData) {
-        isDataAlreadySent = true;
-        const chunkTable = wrapTableForDecimalConversion(
-          tableFromIPC([schema, ipcMessage]),
-        );
-        onData(chunkTable);
-      }
-    });
-
     return new Promise((resolve, reject) => {
       // Cancelling makes the call emit CANCELLED. Reject with the caller's
       // own abort reason instead — the DOM convention for an abortable API —
@@ -1256,6 +1242,46 @@ export class SpiceClient {
         // a caller's long-lived signal keeps it alive.
         stopListening = () => abortSignal.removeEventListener('abort', onAbort);
       }
+
+      // An error thrown inside a stream listener reaches no caller: it
+      // becomes an uncaught exception. Reject with it instead, and stop a
+      // query whose results nobody is reading any more.
+      let abandoned = false;
+      const abandon = (err: unknown) => {
+        abandoned = true;
+        aborted = true;
+        stopListening();
+        (resultStream as { cancel?: () => void }).cancel?.();
+        void this.cancelFlightQuery(queryText);
+        // Whatever the error looks like, running the query again would hand
+        // the callback the same data twice.
+        if (typeof err === 'object' && err !== null) {
+          this._retry.dontRetry(err);
+        }
+        // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
+        reject(err);
+      };
+
+      resultStream.on('data', (response: FlightData) => {
+        if (abandoned) {
+          return;
+        }
+        try {
+          const ipcMessage = getIpcMessage(response);
+          chunks.push(ipcMessage);
+          if (!schema) {
+            schema = ipcMessage;
+          } else if (onData) {
+            isDataAlreadySent = true;
+            const chunkTable = wrapTableForDecimalConversion(
+              tableFromIPC([schema, ipcMessage]),
+            );
+            onData(chunkTable);
+          }
+        } catch (err) {
+          abandon(err);
+        }
+      });
 
       resultStream.on('status', (_response: FlightStatus) => {
         stopListening();
