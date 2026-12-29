@@ -84,6 +84,58 @@ describe('integer parameter range over Flight', () => {
     expect(bound(make())).toEqual({ type, value });
   });
 
+  // The builder is handed a 64-bit number rounded, and a narrower one cut.
+  it.each([
+    ['uint64(-0.9)', () => Param.uint64(-0.9)],
+    ['int64(-(2 ** 63) - 2048)', () => Param.int64(-(2 ** 63) - 2048)],
+    ['int8(128.5)', () => Param.int8(128.5)],
+  ])('refuses the fractional Param.%s', (_label, make) => {
+    expect(() => bound(make())).toThrow(ParameterRangeError);
+  });
+
+  it.each([
+    ['uint64(-0.4)', () => Param.uint64(-0.4), 'Uint64', 0n],
+    ['int8(127.9)', () => Param.int8(127.9), 'Int8', 127],
+    ['uint8(-0.9)', () => Param.uint8(-0.9), 'Uint8', 0],
+  ])('still binds the fractional Param.%s', (_label, make, type, value) => {
+    expect(bound(make())).toEqual({ type, value });
+  });
+
+  // Values of other types reach the builder too, which converts them.
+  it.each([
+    ['int8', '300'],
+    ['int32', '4294967301'],
+    ['int64', '18446744073709551621'],
+    ['uint64', '-1'],
+    ['int8', [300]],
+    ['int8', { valueOf: (): number => 300 }],
+    ['int8', 'not a number'],
+    ['int64', Object(2n ** 64n + 5n)],
+  ] as [string, unknown][])('refuses an %s given as %p', (dataType, value) => {
+    expect(() => bound({ value, dataType })).toThrow(ParameterRangeError);
+  });
+
+  it.each([
+    ['int8', '44', 'Int8', 44],
+    ['int64', '9223372036854775807', 'Int64', 2n ** 63n - 1n],
+    ['int8', true, 'Int8', 1],
+  ] as const)('still binds an %s given as %p', (dataType, given, type, value) => {
+    expect(bound({ value: given, dataType })).toEqual({ type, value });
+  });
+
+  it('binds a type name that is not a type as before', () => {
+    expect(bound({ value: 5, dataType: 'constructor' })).toEqual({
+      type: 'Float64',
+      value: 5,
+    });
+  });
+
+  it('keeps a long value out of the error message', () => {
+    expect(() => bound(Param.uint64(10n ** 1000n))).toThrow(
+      /^Parameter value 1(0{63})\.\.\. does not fit uint64 /,
+    );
+  });
+
   it('refuses an out-of-range named parameter', () => {
     expect(() => serializeNamedParametersToIPC({ id: 2n ** 64n + 5n })).toThrow(
       ParameterRangeError,

@@ -584,7 +584,11 @@ export function inferArrowType(value: unknown): string {
 
   if (typeof value === 'number') {
     // A whole number past the Int64 range is still a double.
-    if (Number.isInteger(value) && fitsInteger(BigInt(value), 'int64')) {
+    if (
+      Number.isInteger(value) &&
+      BigInt(value) >= INT64_RANGE[0] &&
+      BigInt(value) <= INT64_RANGE[1]
+    ) {
       return 'int64';
     }
     return 'float64';
@@ -610,38 +614,69 @@ export function inferArrowType(value: unknown): string {
   return 'utf8';
 }
 
-const INTEGER_RANGES: Record<string, readonly [bigint, bigint]> = {
-  int8: [-(2n ** 7n), 2n ** 7n - 1n],
-  int16: [-(2n ** 15n), 2n ** 15n - 1n],
-  int32: [-(2n ** 31n), 2n ** 31n - 1n],
-  int64: [-(2n ** 63n), 2n ** 63n - 1n],
-  uint8: [0n, 2n ** 8n - 1n],
-  uint16: [0n, 2n ** 16n - 1n],
-  uint32: [0n, 2n ** 32n - 1n],
-  uint64: [0n, 2n ** 64n - 1n],
-};
+const INTEGER_RANGES = new Map<string, readonly [bigint, bigint]>([
+  ['int8', [-(2n ** 7n), 2n ** 7n - 1n]],
+  ['int16', [-(2n ** 15n), 2n ** 15n - 1n]],
+  ['int32', [-(2n ** 31n), 2n ** 31n - 1n]],
+  ['int64', [-(2n ** 63n), 2n ** 63n - 1n]],
+  ['uint8', [0n, 2n ** 8n - 1n]],
+  ['uint16', [0n, 2n ** 16n - 1n]],
+  ['uint32', [0n, 2n ** 32n - 1n]],
+  ['uint64', [0n, 2n ** 64n - 1n]],
+]);
+const INT64_RANGE: readonly [bigint, bigint] = [-(2n ** 63n), 2n ** 63n - 1n];
 
-function fitsInteger(value: bigint, dataType: string): boolean {
-  const [min, max] = INTEGER_RANGES[dataType];
-  return value >= min && value <= max;
+/**
+ * The integer Arrow's builder would be handed for `value`, before it keeps
+ * only the low bits: 64-bit builders convert as BigInt does and take a number
+ * rounded (see convertValue), narrower ones convert as Number does and drop
+ * the fraction. `null` for a value with no integer reading (NaN, Infinity);
+ * `undefined` for one the conversion itself refuses, which the builder then
+ * reports as it always has.
+ */
+function integerToBind(value: unknown, is64Bit: boolean): bigint | null | undefined {
+  if (typeof value === 'bigint') {
+    return value;
+  }
+  try {
+    if (is64Bit && typeof value !== 'number') {
+      return toBigInt(value);
+    }
+    const n = Number(value);
+    if (!Number.isFinite(n)) {
+      return null;
+    }
+    return BigInt(is64Bit ? Math.round(n) : Math.trunc(n));
+  } catch {
+    return undefined;
+  }
 }
 
 /**
  * Arrow's integer builders keep only the low bits of a value, so one outside
  * the type's range would be bound as a different number.
  */
-function checkIntegerRange(value: number | bigint, dataType: string): void {
-  const fits =
-    typeof value === 'bigint'
-      ? fitsInteger(value, dataType)
-      : Number.isFinite(value) &&
-        fitsInteger(BigInt(Math.trunc(value)), dataType);
-  if (!fits) {
-    const [min, max] = INTEGER_RANGES[dataType];
-    throw new ParameterRangeError(
-      `Parameter value ${value} does not fit ${dataType} (${min} to ${max})`,
-    );
+function checkIntegerRange(
+  value: unknown,
+  dataType: string,
+  [min, max]: readonly [bigint, bigint],
+): void {
+  const integer = integerToBind(value, dataType.endsWith('64'));
+  if (integer === undefined || (integer !== null && integer >= min && integer <= max)) {
+    return;
   }
+  let text: string;
+  try {
+    text = parameterText(value);
+  } catch {
+    text = typeof value;
+  }
+  if (text.length > 64) {
+    text = `${text.slice(0, 64)}...`;
+  }
+  throw new ParameterRangeError(
+    `Parameter value ${text} does not fit ${dataType} (${min} to ${max})`,
+  );
 }
 
 /**
@@ -652,11 +687,9 @@ function convertValue(value: unknown, dataType: string): unknown {
     return null;
   }
 
-  if (
-    dataType in INTEGER_RANGES &&
-    (typeof value === 'number' || typeof value === 'bigint')
-  ) {
-    checkIntegerRange(value, dataType);
+  const range = INTEGER_RANGES.get(dataType);
+  if (range && !(value instanceof Date)) {
+    checkIntegerRange(value, dataType, range);
   }
 
   // Temporal builders convert Date themselves (see buildTypedVector), at the
