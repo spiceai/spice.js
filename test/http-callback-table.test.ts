@@ -101,6 +101,29 @@ describe('onData over HTTP', () => {
     ).rejects.toBe(thrown);
   });
 
+  test.each([
+    ['a single', singleBody],
+    ['a chunked', chunkedBody],
+  ])(
+    '%s response is not fetched again when the callback throws an error that looks retryable',
+    async (_name, body) => {
+      respondWith(body);
+      const thrown = Object.assign(new Error('upstream said no'), {
+        status: 503,
+        code: 14,
+      });
+      const spice = client();
+      spice.setMaxRetries(1);
+      const onData = jest.fn(() => {
+        throw thrown;
+      });
+
+      await expect(spice.sql('SELECT 1', onData)).rejects.toBe(thrown);
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+      expect(onData).toHaveBeenCalledTimes(1);
+    },
+  );
+
   test('a body that is not JSON is still reported as a parsing failure', async () => {
     respondWith('not json');
     const onData = jest.fn();

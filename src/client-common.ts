@@ -1490,7 +1490,8 @@ export class SpiceClient {
     // Send partial results if callback provided
     if (onData) {
       for (const rows of chunks) {
-        onData(
+        this.deliver(
+          onData,
           wrapTableForDecimalConversion(
             jsonToArrowTable(schema, rows, int64Plan),
           ),
@@ -1530,10 +1531,31 @@ export class SpiceClient {
     // Outside the `try`: an error the callback throws is the caller's own,
     // not a parsing failure.
     if (onData && rows.length > 0) {
-      onData(wrapTableForDecimalConversion(jsonToArrowTable(schema, rows)));
+      this.deliver(
+        onData,
+        wrapTableForDecimalConversion(jsonToArrowTable(schema, rows)),
+      );
     }
 
     return table;
+  }
+
+  /**
+   * Whatever the callback throws, running the query again would hand it the
+   * same data twice. A primitive is never retried.
+   */
+  private deliver(onData: (data: Table) => void, table: Table): void {
+    try {
+      onData(table);
+    } catch (err) {
+      if (
+        (typeof err === 'object' && err !== null) ||
+        typeof err === 'function'
+      ) {
+        this._retry.dontRetry(err);
+      }
+      throw err;
+    }
   }
 
   /**
