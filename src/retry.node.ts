@@ -8,6 +8,8 @@ import * as grpc from '@grpc/grpc-js';
 //default max retry value
 const FLIGHT_QUERY_MAX_RETRIES = 3;
 const SPICE_NO_RETRY = '_SPICE_NO_RETRY';
+// A frozen error takes no property, so the mark is also kept here.
+const notRetryable = new WeakSet<object>();
 
 /**
  * A failure that carries a gRPC status code, as grpc-js's `ServiceError` does.
@@ -33,7 +35,12 @@ function dontRetry(err: unknown): void {
     // primitive, as `err[SPICE_NO_RETRY] = true` did on one.
     throw new TypeError(`Cannot mark a ${typeof err} as not retryable`);
   }
-  err[SPICE_NO_RETRY] = true;
+  notRetryable.add(err);
+  try {
+    err[SPICE_NO_RETRY] = true;
+  } catch {
+    // not extensible
+  }
 }
 
 function shouldRetryOperationForError(err: unknown): err is GrpcStatusError {
@@ -42,7 +49,7 @@ function shouldRetryOperationForError(err: unknown): err is GrpcStatusError {
   }
 
   // error marked as permanent so operation should not be retried
-  if (err[SPICE_NO_RETRY]) {
+  if (notRetryable.has(err) || err[SPICE_NO_RETRY]) {
     return false;
   }
 
