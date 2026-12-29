@@ -22,6 +22,7 @@ describe('aborting a Flight query before its result stream opens', () => {
   const planned: string[] = [];
   const cancelledWhilePlanning: string[] = [];
   let doGetCalls = 0;
+  let holdResults = false;
   const actions: string[] = [];
 
   beforeAll(async () => {
@@ -67,6 +68,9 @@ describe('aborting a Flight query before its result stream opens', () => {
     };
     impl.DoGet = (call: any) => {
       doGetCalls += 1;
+      if (holdResults) {
+        return;
+      }
       for (const m of messages) {
         call.write({ dataHeader: m.header, dataBody: m.body });
       }
@@ -107,6 +111,7 @@ describe('aborting a Flight query before its result stream opens', () => {
     planned.length = 0;
     cancelledWhilePlanning.length = 0;
     doGetCalls = 0;
+    holdResults = false;
     actions.length = 0;
   });
 
@@ -197,6 +202,48 @@ describe('aborting a Flight query before its result stream opens', () => {
       'CreatePreparedStatement',
       'ClosePreparedStatement',
     ]);
+  });
+
+  describe('with an abort reason that carries a retryable gRPC status', () => {
+    const upstreamFailure = () =>
+      Object.assign(new Error('upstream unavailable'), {
+        code: grpc.status.UNAVAILABLE,
+      });
+
+    it('rejects with it once when it fires before the result stream opens', async () => {
+      const controller = new AbortController();
+      const reason = upstreamFailure();
+      const query = newClient().sql('SELECT v FROM t', {
+        signal: controller.signal,
+      });
+      const outcome = expect(query).rejects.toBe(reason);
+
+      await planningStarted();
+      controller.abort(reason);
+
+      await outcome;
+      await settle(1500);
+      expect(getFlightInfoCalls).toBe(1);
+    });
+
+    it('rejects with it once when it fires while results are streaming', async () => {
+      holdResults = true;
+      const controller = new AbortController();
+      const reason = upstreamFailure();
+      const query = newClient().sql('SELECT v FROM t', {
+        signal: controller.signal,
+      });
+      const outcome = expect(query).rejects.toBe(reason);
+
+      for (let waited = 0; doGetCalls === 0 && waited < 5000; waited += 5) {
+        await settle(5);
+      }
+      controller.abort(reason);
+
+      await outcome;
+      await settle(1500);
+      expect(getFlightInfoCalls).toBe(1);
+    });
   });
 
   it('still returns the result when the signal never fires', async () => {
