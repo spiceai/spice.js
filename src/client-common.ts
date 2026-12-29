@@ -1208,6 +1208,7 @@ export class SpiceClient {
       queryText,
       parameters,
       headers,
+      signal,
     );
 
     // indicates that data has been partially or fully sent
