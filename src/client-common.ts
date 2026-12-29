@@ -194,6 +194,16 @@ function isSqlJsonOptions(
   return signal !== undefined && typeof signal !== 'string';
 }
 
+/** The error a Flight query rejects with when its result cannot be decoded. */
+function flightDecodeError(err: unknown): Error {
+  return new Error(
+    `Could not decode the Arrow Flight result: ${
+      err instanceof Error ? err.message : String(err)
+    }`,
+    { cause: err },
+  );
+}
+
 /**
  * True when the runtime's truncated `sql_preview` could have come from this
  * query text. The runtime cuts the preview short and marks it with an
@@ -1276,9 +1286,15 @@ export class SpiceClient {
             schema = ipcMessage;
           } else if (onData) {
             isDataAlreadySent = true;
-            const chunkTable = wrapTableForDecimalConversion(
-              tableFromIPC([schema, ipcMessage]),
-            );
+            let chunkTable: Table;
+            try {
+              chunkTable = wrapTableForDecimalConversion(
+                tableFromIPC([schema, ipcMessage]),
+              );
+            } catch (err) {
+              abandon(flightDecodeError(err));
+              return;
+            }
             onData(chunkTable);
           }
         } catch (err) {
@@ -1291,8 +1307,12 @@ export class SpiceClient {
         if (aborted) {
           return;
         }
-        const table = wrapTableForDecimalConversion(tableFromIPC(chunks));
-        resolve(table);
+        // Thrown from this listener, a decoding failure would reach no caller.
+        try {
+          resolve(wrapTableForDecimalConversion(tableFromIPC(chunks)));
+        } catch (err) {
+          reject(flightDecodeError(err));
+        }
       });
 
       // A gRPC call stream emits 'error' with a ServiceError, an Error
