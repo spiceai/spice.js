@@ -123,6 +123,16 @@ describe('integer parameter range over Flight', () => {
     expect(bound({ value: given, dataType })).toEqual({ type, value });
   });
 
+  it('checks a Date given an integer type as the microseconds it is bound as', () => {
+    expect(() => bound({ value: new Date(-1), dataType: 'uint64' })).toThrow(
+      'Parameter value -1000 does not fit uint64',
+    );
+    expect(bound({ value: new Date(1000), dataType: 'int64' })).toEqual({
+      type: 'Int64',
+      value: 1000000n,
+    });
+  });
+
   it('binds a type name that is not a type as before', () => {
     expect(bound({ value: 5, dataType: 'constructor' })).toEqual({
       type: 'Float64',

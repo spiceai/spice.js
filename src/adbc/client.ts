@@ -688,8 +688,13 @@ function convertValue(value: unknown, dataType: string): unknown {
   }
 
   const range = INTEGER_RANGES.get(dataType);
-  if (range && !(value instanceof Date)) {
-    checkIntegerRange(value, dataType, range);
+  if (range) {
+    // A Date given an integer type is bound as epoch microseconds, below.
+    checkIntegerRange(
+      value instanceof Date ? BigInt(value.getTime()) * 1000n : value,
+      dataType,
+      range,
+    );
   }
 
   // Temporal builders convert Date themselves (see buildTypedVector), at the
