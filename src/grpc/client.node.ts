@@ -495,6 +495,7 @@ export class GrpcFlightClient {
     client: FlightServiceClient,
     queryText: string,
     parameters: QueryParameters,
+    signal?: AbortSignal,
   ): Promise<EventEmitter> {
     const created = await this.doAction(
       client,
@@ -523,25 +524,14 @@ export class GrpcFlightClient {
 
       handle = await this.bindParameters(client, handle, ipc);
 
-      const ticket = await new Promise<Ticket>((resolve, reject) => {
-        client.GetFlightInfo(
-          {
-            type: DescriptorType.CMD,
-            cmd: encodeCommandPreparedStatementQuery(handle),
-          },
-          (err, result) => {
-            if (err) {
-              reject(err);
-              return;
-            }
-            if (!result?.endpoint?.[0]?.ticket) {
-              reject(new Error('Invalid FlightInfo response: missing ticket'));
-              return;
-            }
-            resolve(result.endpoint[0].ticket);
-          },
-        );
-      });
+      const ticket = await this.getFlightTicket(
+        client,
+        {
+          type: DescriptorType.CMD,
+          cmd: encodeCommandPreparedStatementQuery(handle),
+        },
+        signal,
+      );
 
       const stream = client.DoGet(ticket);
 
@@ -570,6 +560,43 @@ export class GrpcFlightClient {
       });
       throw err;
     }
+  }
+
+  /**
+   * Returns the ticket for a query's results. A signal that fires while the
+   * request is pending cancels it and rejects with the signal's reason.
+   */
+  private getFlightTicket(
+    client: FlightServiceClient,
+    descriptor: FlightDescriptor,
+    signal?: AbortSignal,
+  ): Promise<Ticket> {
+    return new Promise<Ticket>((resolve, reject) => {
+      if (signal?.aborted) {
+        // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
+        reject(signal.reason);
+        return;
+      }
+      const onAbort = () => call.cancel();
+      const call = client.GetFlightInfo(descriptor, (err, result) => {
+        signal?.removeEventListener('abort', onAbort);
+        if (signal?.aborted) {
+          // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
+          reject(signal.reason);
+          return;
+        }
+        if (err) {
+          reject(err);
+          return;
+        }
+        if (!result?.endpoint?.[0]?.ticket) {
+          reject(new Error('Invalid FlightInfo response: missing ticket'));
+          return;
+        }
+        resolve(result.endpoint[0].ticket);
+      });
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
   }
 
   /**
@@ -646,6 +673,7 @@ export class GrpcFlightClient {
     queryText: string,
     parameters?: QueryParameters,
     headers?: { [key: string]: string },
+    signal?: AbortSignal,
   ): Promise<EventEmitter> {
     const meta = new grpc.Metadata();
     meta.set('authorization', `Bearer ${this.apiKey || ''}`);
@@ -666,7 +694,7 @@ export class GrpcFlightClient {
     // for a caller to release it with, so it is closed here once the query is
     // over. An open client keeps its connection to the runtime.
     try {
-      return await this.openResultStream(client, queryText, parameters);
+      return await this.openResultStream(client, queryText, parameters, signal);
     } catch (err) {
       client.close();
       throw err;
@@ -677,6 +705,7 @@ export class GrpcFlightClient {
     client: FlightServiceClient,
     queryText: string,
     parameters?: QueryParameters,
+    signal?: AbortSignal,
   ): Promise<EventEmitter> {
     // Check if we have parameters to bind
     const hasParameters =
@@ -687,28 +716,22 @@ export class GrpcFlightClient {
     // Parameterized queries bind server-side via Flight SQL prepared statements,
     // so values keep their types and never enter the SQL text.
     if (hasParameters) {
-      return this.executePreparedStatement(client, queryText, parameters);
+      return this.executePreparedStatement(
+        client,
+        queryText,
+        parameters,
+        signal,
+      );
     }
 
     // Use simple GetFlightInfo/DoGet
     const commandBuff = Buffer.from(queryText, 'utf8');
 
-    const flightTicket = await new Promise<Ticket>((resolve, reject) => {
-      client.GetFlightInfo(
-        { type: DescriptorType.CMD, cmd: commandBuff },
-        (err, result) => {
-          if (err) {
-            reject(err);
-            return;
-          }
-          if (!result?.endpoint?.[0]?.ticket) {
-            reject(new Error('Invalid FlightInfo response: missing ticket'));
-            return;
-          }
-          resolve(result.endpoint[0].ticket);
-        },
-      );
-    });
+    const flightTicket = await this.getFlightTicket(
+      client,
+      { type: DescriptorType.CMD, cmd: commandBuff },
+      signal,
+    );
 
     // DoGet returns a stream of FlightData
     const stream = client.DoGet(flightTicket);

@@ -1208,6 +1208,7 @@ export class SpiceClient {
       queryText,
       parameters,
       headers,
+      signal,
     );
 
     // indicates that data has been partially or fully sent
@@ -1561,18 +1562,44 @@ export class SpiceClient {
 
     const requestHeaders = options?.headers ?? headers;
 
-    return this._retry.retryWithExponentialBackoff<Table>(() => {
-      // Checked per attempt: a retry scheduled before the abort must not
-      // start new work after it.
-      options?.signal?.throwIfAborted();
-      return this.doQueryRequest(
-        queryText,
-        options?.parameters,
-        callback,
-        requestHeaders,
-        options?.signal,
-      );
-    }, this._maxRetries);
+    const signal = options?.signal;
+    // An abort reason is the caller's value and may look retryable, a
+    // forwarded gRPC error for one. This stands in for it inside the retry
+    // loop, so an aborted query is never run again.
+    let stopped = false;
+    const stop = (): Error => {
+      stopped = true;
+      const marker = new Error('query aborted');
+      this._retry.dontRetry(marker);
+      return marker;
+    };
+
+    try {
+      return await this._retry.retryWithExponentialBackoff<Table>(async () => {
+        if (signal?.aborted) {
+          throw stop();
+        }
+        try {
+          return await this.doQueryRequest(
+            queryText,
+            options?.parameters,
+            callback,
+            requestHeaders,
+            signal,
+          );
+        } catch (err) {
+          if (signal?.aborted) {
+            throw stop();
+          }
+          throw err;
+        }
+      }, this._maxRetries);
+    } catch (err) {
+      if (stopped) {
+        throw signal?.reason;
+      }
+      throw err;
+    }
   }
 
   /**
