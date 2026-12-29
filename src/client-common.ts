@@ -1508,20 +1508,16 @@ export class SpiceClient {
     onData: ((data: Table) => void) | undefined,
     isSpiceAI: boolean,
   ): Table {
+    let schema: ReturnType<typeof normalizeSchema>;
+    let rows: SqlV1JsonResponse['data'];
+    let table: Table;
     try {
       // Lossless: Int64 values outside ±(2^53-1) stay exact (bigint).
       const jsonData: unknown = parseJsonLossless(body, 'bigint', false, true);
       const sqlV1 = convertToSqlV1Format(jsonData, isSpiceAI);
-      const schema = normalizeSchema(sqlV1.schema);
-      const rows = sqlV1.data;
-
-      // Send results via callback if provided
-      if (onData && rows.length > 0) {
-        const table = jsonToArrowTable(schema, rows);
-        onData(table);
-      }
-
-      return wrapTableForDecimalConversion(jsonToArrowTable(schema, rows));
+      schema = normalizeSchema(sqlV1.schema);
+      rows = sqlV1.data;
+      table = wrapTableForDecimalConversion(jsonToArrowTable(schema, rows));
     } catch (error) {
       throw new Error(
         `Failed to parse query response: ${
@@ -1530,6 +1526,14 @@ export class SpiceClient {
         { cause: error },
       );
     }
+
+    // Outside the `try`: an error the callback throws is the caller's own,
+    // not a parsing failure.
+    if (onData && rows.length > 0) {
+      onData(wrapTableForDecimalConversion(jsonToArrowTable(schema, rows)));
+    }
+
+    return table;
   }
 
   /**
