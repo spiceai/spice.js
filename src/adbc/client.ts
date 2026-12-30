@@ -394,13 +394,26 @@ function buildTypedVector(
     // Numbers are days since the epoch. Dates are floored to their UTC day
     // (pre-epoch included). Arrow's builder takes milliseconds.
     return vectorFromArray(
-      values.map((v) =>
-        typeof v === 'number'
-          ? v * 86_400_000
-          : v instanceof Date
-            ? Math.floor(v.getTime() / 86_400_000) * 86_400_000
-            : v,
-      ),
+      values.map((v) => {
+        const days =
+          v instanceof Date ? Math.floor(v.getTime() / 86_400_000) : v;
+        return typeof days === 'number'
+          ? Number(toWholeCount(days, 'Date32', INT32_RANGE, v)) * 86_400_000
+          : days;
+      }),
+      arrowType,
+    );
+  }
+  if (DataType.isDate(arrowType)) {
+    return vectorFromArray(
+      values.map((v) => {
+        if (typeof v === 'number' || typeof v === 'bigint') {
+          toWholeCount(v, 'Date64', INT64_RANGE);
+        } else if (v instanceof Date) {
+          toWholeCount(v.getTime(), 'Date64', INT64_RANGE, v);
+        }
+        return v;
+      }),
       arrowType,
     );
   }
@@ -421,14 +434,32 @@ function buildTypedVector(
       arrowType,
     );
   }
-  if (
-    DataType.isDuration(arrowType) ||
-    (DataType.isTime(arrowType) && arrowType.bitWidth === 64)
-  ) {
+  if (DataType.isDuration(arrowType)) {
     return vectorFromArray(
-      values.map((v) =>
-        toInt64Count(v, DataType.isDuration(arrowType) ? 'Duration' : 'Time64'),
-      ),
+      values.map((v) => toInt64Count(v, 'Duration')),
+      arrowType,
+    );
+  }
+  if (DataType.isTime(arrowType)) {
+    const is64Bit = arrowType.bitWidth === 64;
+    const typeName = is64Bit ? 'Time64' : 'Time32';
+    const range = [
+      0n,
+      86_400n * TIMESTAMP_UNIT_PER_SECOND[arrowType.unit] - 1n,
+    ] as const;
+    return vectorFromArray(
+      values.map((v) => {
+        if (v === null || v === undefined) {
+          return v;
+        }
+        const count = toWholeCount(
+          typeof v === 'number' || (is64Bit && typeof v === 'bigint') ? v : NaN,
+          typeName,
+          range,
+          v,
+        );
+        return is64Bit ? count : Number(count);
+      }),
       arrowType,
     );
   }
@@ -436,7 +467,34 @@ function buildTypedVector(
 }
 
 /**
- * A Duration or Time64 value as the 64-bit integer Arrow stores. The builder
+ * A Date32, Date64 or Time value as the whole count Arrow stores. The builders
+ * keep only the low bits of a count and read NaN as 0, and a time of day is
+ * less than one day (format/Schema.fbs: Time), so any other count is refused.
+ * `given` is the caller's value when the count was derived from it.
+ */
+function toWholeCount(
+  value: number | bigint,
+  typeName: string,
+  [min, max]: readonly [bigint, bigint],
+  given: unknown = value,
+): bigint {
+  if (typeof value === 'bigint' || Number.isInteger(value)) {
+    const count = BigInt(value);
+    if (count >= min && count <= max) {
+      return count;
+    }
+  }
+  let text = String(given);
+  if (text.length > 64) {
+    text = `${text.slice(0, 64)}...`;
+  }
+  throw new ParameterRangeError(
+    `Parameter value ${text} is not a whole ${typeName} count (${min} to ${max})`,
+  );
+}
+
+/**
+ * A Duration value as the 64-bit integer Arrow stores. The builder
  * takes only a bigint and keeps its low 64 bits, so a number is converted here
  * and a fraction or an out-of-range count is refused. Other values reach the
  * builder as given.
@@ -661,6 +719,7 @@ const INTEGER_RANGES = new Map<string, readonly [bigint, bigint]>([
   ['uint64', [0n, 2n ** 64n - 1n]],
 ]);
 const INT64_RANGE: readonly [bigint, bigint] = [-(2n ** 63n), 2n ** 63n - 1n];
+const INT32_RANGE: readonly [bigint, bigint] = [-(2n ** 31n), 2n ** 31n - 1n];
 
 /**
  * The integer Arrow's builder would be handed for `value`, before it keeps
