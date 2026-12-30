@@ -64,6 +64,14 @@ describe('temporal parameter range over Flight', () => {
       () => Param.date64(new Date('not a date')),
     ],
     [
+      "time32(new Date(5), { unit: 'Second' })",
+      () => Param.time32(new Date(5) as unknown as number, { unit: 'Second' }),
+    ],
+    [
+      "time32('4294967301', { unit: 'Second' })",
+      () => Param.time32('4294967301' as unknown as number, { unit: 'Second' }),
+    ],
+    [
       'date64(2n ** 64n + 5n)',
       () => Param.date64((2n ** 64n + 5n) as unknown as number),
     ],

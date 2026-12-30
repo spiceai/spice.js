@@ -449,10 +449,15 @@ function buildTypedVector(
     ] as const;
     return vectorFromArray(
       values.map((v) => {
-        if (typeof v !== 'number' && typeof v !== 'bigint') {
+        if (v === null || v === undefined) {
           return v;
         }
-        const count = toWholeCount(v, typeName, range);
+        const count = toWholeCount(
+          typeof v === 'number' || typeof v === 'bigint' ? v : NaN,
+          typeName,
+          range,
+          v,
+        );
         return is64Bit ? count : Number(count);
       }),
       arrowType,
