@@ -453,7 +453,7 @@ function buildTypedVector(
           return v;
         }
         const count = toWholeCount(
-          typeof v === 'number' || typeof v === 'bigint' ? v : NaN,
+          typeof v === 'number' || (is64Bit && typeof v === 'bigint') ? v : NaN,
           typeName,
           range,
           v,
