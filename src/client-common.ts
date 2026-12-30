@@ -180,9 +180,12 @@ function isBufferLike(value: unknown): value is BufferLike {
  * runtime would bind NULL in place of the number.
  */
 function checkJsonNumber(value: unknown, placeholder: string): void {
-  if (typeof value === 'number' && !Number.isFinite(value)) {
+  const number = value instanceof Number ? value.valueOf() : value;
+  if (typeof number === 'number' && !Number.isFinite(number)) {
+    // A named placeholder is the caller's own text: keep it short and on one line.
+    const name = placeholder.slice(0, 64).replace(/\p{Cc}/gu, '?');
     throw new ParameterRangeError(
-      `Parameter $${placeholder} is ${value}, which a JSON request over HTTP cannot carry; ` +
+      `Parameter $${name} is ${number}, which a JSON request over HTTP cannot carry; ` +
         'it would be bound as NULL. Arrow Flight binds it as a Float64',
     );
   }

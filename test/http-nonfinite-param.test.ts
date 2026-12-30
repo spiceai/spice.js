@@ -108,6 +108,29 @@ describe('NaN and Infinity parameters over HTTP', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  test('refuses a boxed NaN', async () => {
+    const { client, fetchMock } = makeHttpClient();
+
+    await expect(
+      client.sql('SELECT $1 AS v', {
+        parameters: [new Number(NaN) as unknown as number],
+      }),
+    ).rejects.toMatchObject({ name: RANGE_ERROR });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  test('keeps a long or multi-line parameter name out of the message', async () => {
+    const { client } = makeHttpClient();
+    const name = `a\nb${'x'.repeat(1000)}`;
+
+    await expect(
+      client.sql('SELECT 1', { parameters: { [name]: NaN } }),
+    ).rejects.toMatchObject({
+      name: RANGE_ERROR,
+      message: expect.stringMatching(/^Parameter \$a\?bx{61} is NaN/),
+    });
+  });
+
   test('finite numbers, null and non-numeric text are still sent', async () => {
     const { client, fetchMock } = makeHttpClient();
 
