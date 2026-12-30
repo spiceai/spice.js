@@ -421,7 +421,43 @@ function buildTypedVector(
       arrowType,
     );
   }
+  if (
+    DataType.isDuration(arrowType) ||
+    (DataType.isTime(arrowType) && arrowType.bitWidth === 64)
+  ) {
+    return vectorFromArray(
+      values.map((v) =>
+        toInt64Count(v, DataType.isDuration(arrowType) ? 'Duration' : 'Time64'),
+      ),
+      arrowType,
+    );
+  }
   return vectorFromArray(values, arrowType);
+}
+
+/**
+ * A Duration or Time64 value as the 64-bit integer Arrow stores. The builder
+ * takes only a bigint and keeps its low 64 bits, so a number is converted here
+ * and a fraction or an out-of-range count is refused. Other values reach the
+ * builder as given.
+ */
+function toInt64Count(value: unknown, typeName: string): unknown {
+  if (typeof value !== 'number' && typeof value !== 'bigint') {
+    return value;
+  }
+  if (typeof value === 'bigint' || Number.isInteger(value)) {
+    const count = BigInt(value);
+    if (count >= INT64_RANGE[0] && count <= INT64_RANGE[1]) {
+      return count;
+    }
+  }
+  let text = String(value);
+  if (text.length > 64) {
+    text = `${text.slice(0, 64)}...`;
+  }
+  throw new ParameterRangeError(
+    `Parameter value ${text} is not a whole 64-bit count for ${typeName}`,
+  );
 }
 
 /**
