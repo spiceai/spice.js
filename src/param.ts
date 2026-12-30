@@ -432,7 +432,10 @@ export class Param {
 // Re-export for convenience
 export default Param;
 
-/** Thrown for an integer parameter outside the range of its Arrow type. */
+/**
+ * Thrown for a parameter value its transport cannot carry: an integer outside
+ * the range of its Arrow type, or NaN or Infinity in a JSON (HTTP) request.
+ */
 export class ParameterRangeError extends RangeError {
   constructor(message: string) {
     super(message);
