@@ -37,6 +37,25 @@ describe('FixedSizeBinary parameter length over Flight', () => {
     expect(outcome(Param.fixedSizeBinary(value, { byteWidth }))).toBe(RANGE_ERROR);
   });
 
+  it.each([
+    ['a Uint16Array of 4 bytes', new Uint16Array([0x0201, 0x0403])],
+    ['a DataView of 4 bytes', new DataView(new ArrayBuffer(4))],
+    ['an ArrayBuffer of 4 bytes', new ArrayBuffer(4)],
+    ['an array of 4 numbers', [1, 2, 3, 4]],
+    ['a string of 4 characters', 'abcd'],
+  ])('refuses %s, which is not a Uint8Array', (_name, value) => {
+    expect(
+      outcome(Param.fixedSizeBinary(value as unknown as Uint8Array, { byteWidth: 4 })),
+    ).toBe(RANGE_ERROR);
+  });
+
+  it('binds NULL', () => {
+    const ipc = serializeParametersToIPC([
+      Param.fixedSizeBinary(null as unknown as Uint8Array, { byteWidth: 4 }),
+    ]);
+    expect(tableFromIPC(ipc).getChildAt(0)!.get(0)).toBeNull();
+  });
+
   it('refuses a named parameter of the wrong length', () => {
     let name = 'nothing thrown';
     try {
