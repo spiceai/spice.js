@@ -463,6 +463,16 @@ function buildTypedVector(
       arrowType,
     );
   }
+  if (DataType.isFixedSizeBinary(arrowType)) {
+    const { byteWidth } = arrowType;
+    for (const v of values) {
+      if (ArrayBuffer.isView(v) && v.byteLength !== byteWidth) {
+        throw new ParameterRangeError(
+          `Parameter value of ${v.byteLength} bytes is not a FixedSizeBinary(${byteWidth}) value`,
+        );
+      }
+    }
+  }
   return vectorFromArray(values, arrowType);
 }
 
