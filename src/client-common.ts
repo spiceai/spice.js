@@ -176,6 +176,19 @@ function isBufferLike(value: unknown): value is BufferLike {
 }
 
 /**
+ * JSON has no NaN or Infinity: JSON.stringify writes them as `null`, and the
+ * runtime would bind NULL in place of the number.
+ */
+function checkJsonNumber(value: unknown, placeholder: string): void {
+  if (typeof value === 'number' && !Number.isFinite(value)) {
+    throw new ParameterRangeError(
+      `Parameter $${placeholder} is ${value}, which a JSON request over HTTP cannot carry; ` +
+        'it would be bound as NULL. Arrow Flight binds it as a Float64',
+    );
+  }
+}
+
+/**
  * Tells `sqlJson`'s options object apart from the headers bag it used to take
  * in the same position. Header values are always strings, so a `signal` that
  * is not a string — or a `headers` key at all — means this is the options
@@ -1083,8 +1096,9 @@ export class SpiceClient {
 
     if (Array.isArray(parameters)) {
       // Positional parameters - convert to simple array
-      return parameters.map((val) => {
+      return parameters.map((val, index) => {
         const extractedVal = this.extractParamValue(val);
+        checkJsonNumber(extractedVal, String(index + 1));
         if (extractedVal === null) return null;
         if (extractedVal instanceof Date) return extractedVal.toISOString();
         // bigint stays a bigint so it serializes as an exact JSON integer (Int64),
@@ -1101,6 +1115,7 @@ export class SpiceClient {
       const converted: Record<string, unknown> = {};
       for (const [name, value] of Object.entries(parameters)) {
         const extractedValue = this.extractParamValue(value);
+        checkJsonNumber(extractedValue, name);
         // JSON.stringify drops a key whose value is undefined, and the runtime
         // then finds no value for the placeholder. Send NULL, as Flight does.
         let serializedValue: unknown = extractedValue ?? null;
