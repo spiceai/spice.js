@@ -60,6 +60,14 @@ describe('temporal parameter range over Flight', () => {
     ['date64(1.5)', () => Param.date64(1.5)],
     ['date64(NaN)', () => Param.date64(NaN)],
     [
+      "date64(new Date('not a date'))",
+      () => Param.date64(new Date('not a date')),
+    ],
+    [
+      'date64(2n ** 64n + 5n)',
+      () => Param.date64((2n ** 64n + 5n) as unknown as number),
+    ],
+    [
       "time32(2 ** 32 + 5, { unit: 'Second' })",
       () => Param.time32(2 ** 32 + 5, { unit: 'Second' }),
     ],

@@ -407,8 +407,10 @@ function buildTypedVector(
   if (DataType.isDate(arrowType)) {
     return vectorFromArray(
       values.map((v) => {
-        if (typeof v === 'number') {
+        if (typeof v === 'number' || typeof v === 'bigint') {
           toWholeCount(v, 'Date64', INT64_RANGE);
+        } else if (v instanceof Date) {
+          toWholeCount(v.getTime(), 'Date64', INT64_RANGE, v);
         }
         return v;
       }),
