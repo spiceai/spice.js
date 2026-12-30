@@ -14,7 +14,7 @@ export class SpiceClient extends SpiceClientCommon {
 }
 
 // Export Param class for explicit Arrow type control
-export { Param } from './param';
+export { Param, ParameterRangeError } from './param';
 export type {
   ArrowTypeId,
   TimeUnit,

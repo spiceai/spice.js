@@ -905,6 +905,7 @@ query string on the client.
 
 - **SQL Injection Prevention**: Values are bound, never concatenated into the SQL text
 - **Type Safety**: Parameters keep their declared Arrow types end to end
+- **Range Checks**: An integer parameter outside the range of its type, such as `Param.int8(300)` or a `bigint` past 64 bits, throws a `ParameterRangeError` instead of binding a different number. A whole `number` past the Int64 range is bound as a Float64
 - **Automatic fallback**: Works in all environments (Node.js and browser)
 
 For more information, see [docs/PARAMETERIZED_QUERIES.md](./docs/PARAMETERIZED_QUERIES.md).

@@ -61,7 +61,7 @@ import {
   wordsToUnscaled,
 } from './decimal';
 import { Logger } from './logger';
-import { Param } from './param';
+import { Param, ParameterRangeError } from './param';
 
 // Retry will be imported by the platform-specific entry point
 export interface RetryModule {
@@ -1159,6 +1159,11 @@ export class SpiceClient {
           const authError = toFlightAuthError(error);
           if (authError) {
             throw authError;
+          }
+          // HTTP sends parameters as JSON with no declared type, so it would
+          // run the query with a value the caller's type cannot hold.
+          if (error instanceof ParameterRangeError) {
+            throw error;
           }
           this._logger.warn(
             `[spice.js] Arrow Flight query failed, falling back to HTTP: ${

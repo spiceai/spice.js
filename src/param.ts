@@ -431,3 +431,11 @@ export class Param {
 
 // Re-export for convenience
 export default Param;
+
+/** Thrown for an integer parameter outside the range of its Arrow type. */
+export class ParameterRangeError extends RangeError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ParameterRangeError';
+  }
+}
