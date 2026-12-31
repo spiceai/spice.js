@@ -790,6 +790,63 @@ function checkIntegerRange(
   );
 }
 
+/** The least magnitude that rounds to Infinity as a Float16 (IEEE 754 binary16). */
+const FLOAT16_OVERFLOW = 65520;
+
+const FLOAT16_MAX = 65504;
+const FLOAT32_MAX = 3.4028234663852886e38;
+
+/**
+ * Arrow's Float32 and Float16 builders round a value to the type's width, so a
+ * finite number past the type's largest value would be bound as Infinity; the
+ * Float16 builder binds some of them as an unrelated finite number.
+ */
+function checkFloatWidth(value: unknown, dataType: string): void {
+  if (dataType !== 'float32' && dataType !== 'float16') {
+    return;
+  }
+  let wide: number;
+  try {
+    // The builder reads a value as Number does; it reports a bigint itself.
+    wide = typeof value === 'bigint' ? NaN : Number(value);
+  } catch {
+    return;
+  }
+  if (!Number.isFinite(wide)) {
+    return;
+  }
+  const overflows =
+    dataType === 'float32'
+      ? !Number.isFinite(Math.fround(wide))
+      : Math.abs(wide) >= FLOAT16_OVERFLOW;
+  if (overflows) {
+    throw new ParameterRangeError(
+      `Parameter value ${wide} does not fit ${dataType} (largest finite value ${
+        dataType === 'float32' ? FLOAT32_MAX : FLOAT16_MAX
+      })`,
+    );
+  }
+}
+
+/**
+ * A string with an unpaired UTF-16 surrogate has no UTF-8 encoding: the
+ * encoder writes U+FFFD in its place, so different text would be bound.
+ */
+function checkWellFormedString(value: unknown, dataType: string): void {
+  if (dataType !== 'utf8' && dataType !== 'large_utf8') {
+    return;
+  }
+  if (typeof value !== 'string' && !(value instanceof String)) {
+    return;
+  }
+  const index = String(value).search(/\p{Cs}/u);
+  if (index >= 0) {
+    throw new ParameterRangeError(
+      `Parameter value is not a well-formed string: the UTF-16 surrogate at index ${index} is unpaired, and UTF-8 cannot encode it`,
+    );
+  }
+}
+
 /**
  * Converts a JavaScript value to the appropriate Arrow-compatible format
  */
@@ -807,6 +864,9 @@ function convertValue(value: unknown, dataType: string): unknown {
       range,
     );
   }
+
+  checkFloatWidth(value, dataType);
+  checkWellFormedString(value, dataType);
 
   // Temporal builders convert Date themselves (see buildTypedVector), at the
   // declared unit. Any other type keeps the historical microsecond encoding.
