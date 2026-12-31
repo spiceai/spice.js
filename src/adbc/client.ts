@@ -894,10 +894,12 @@ export function float16Bits(value: number): number {
  * a value as String does. A string with an unpaired UTF-16 surrogate has no
  * UTF-8 encoding, and the encoder writes U+FFFD in its place, so different
  * text would be bound. The value is read once here and the builder gets the
- * text that was checked. A Date is returned as given (see convertValue).
+ * text that was checked. A Date is returned as given (see convertValue), and
+ * a symbol for the builder to report as it always has.
  */
 function textToBind(value: unknown): unknown {
-  if (value instanceof Date) {
+  // String() names a symbol where the builder refuses one.
+  if (value instanceof Date || typeof value === 'symbol') {
     return value;
   }
   let text: string;

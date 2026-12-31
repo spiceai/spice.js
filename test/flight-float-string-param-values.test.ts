@@ -164,6 +164,11 @@ describe('String parameter with an unpaired surrogate over Flight', () => {
     expect(message).not.toContain('secret');
   });
 
+  it('still refuses a symbol, as the builder always has', () => {
+    expect(outcome(Param.string(Symbol('x') as unknown as string))).toBe('TypeError');
+    expect(outcome(Symbol('x'))).toBe('TypeError');
+  });
+
   it('binds a value that is not a string as its text, as before', () => {
     expect(outcome(Param.string(123 as unknown as string))).toBe('bound "123"');
     expect(outcome(Param.string(true as unknown as string))).toBe('bound "true"');
