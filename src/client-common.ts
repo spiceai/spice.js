@@ -61,7 +61,7 @@ import {
   wordsToUnscaled,
 } from './decimal';
 import { Logger } from './logger';
-import { Param, ParameterRangeError } from './param';
+import { Param, ParameterRangeError, isParameterEncodingError } from './param';
 
 // Retry will be imported by the platform-specific entry point
 export interface RetryModule {
@@ -1180,7 +1180,7 @@ export class SpiceClient {
           }
           // HTTP sends parameters as JSON with no declared type, so it would
           // run the query with a value the caller's type cannot hold.
-          if (error instanceof ParameterRangeError) {
+          if (isParameterEncodingError(error)) {
             throw error;
           }
           this._logger.warn(
