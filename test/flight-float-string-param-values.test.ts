@@ -3,7 +3,9 @@
  * type's range, and a string parameter when it has an unpaired UTF-16
  * surrogate. Arrow's builders bound the first as Infinity (or, for some
  * Float16 values, an unrelated number) and the second with U+FFFD in place of
- * the surrogate, so the query ran with a different value.
+ * the surrogate, so the query ran with a different value. A Float16 value in
+ * range is bound as the nearest binary16 value; Arrow's conversion bound
+ * 2047.9 as 1024.
  */
 import { tableFromIPC } from 'apache-arrow';
 import { Param } from '../src/param';
@@ -60,6 +62,15 @@ describe('Float32 and Float16 parameter range over Flight', () => {
     expect(outcome(param)).toBe(`bound ${bound}`);
   });
 
+  it('reads the value once, so the number checked is the number bound', () => {
+    let reads = 0;
+    const value = {
+      valueOf: () => (reads++ === 0 ? 1.5 : 1e300),
+    };
+    expect(outcome(Param.float32(value as unknown as number))).toBe('bound 1.5');
+    expect(reads).toBe(1);
+  });
+
   it('refuses a named parameter past the range', () => {
     let name = 'nothing thrown';
     let message = '';
@@ -76,6 +87,51 @@ describe('Float32 and Float16 parameter range over Flight', () => {
   });
 });
 
+describe('Float16 parameter encoding over Flight', () => {
+  /** The 16 bits bound for a Float16 parameter. */
+  function boundBits(param: unknown): string {
+    const bits = tableFromIPC(serializeParametersToIPC([param])).getChildAt(0)!.data[0]
+      .values as Uint16Array;
+    return `0x${bits[0].toString(16).padStart(4, '0')}`;
+  }
+
+  // Expected bits are IEEE 754 binary16, round to nearest, ties to even.
+  it.each([
+    [1.5, '0x3e00'],
+    [-2, '0xc000'],
+    [0.1, '0x2e66'],
+    [1000.5, '0x63d1'],
+    // The significand rounds up into the next exponent.
+    [1.9999999, '0x4000'],
+    [2047.9, '0x6800'],
+    [65519.99, '0x7bff'],
+    // Ties: 1 + 2^-11 is halfway to the next value and goes to the even one.
+    [1.00048828125, '0x3c00'],
+    [1.00146484375, '0x3c02'],
+    // Subnormals are whole counts of 2^-24.
+    [2 ** -24, '0x0001'],
+    [1e-10, '0x0000'],
+    [6e-5, '0x03ef'],
+    [2 ** -14, '0x0400'],
+    [0, '0x0000'],
+    [-0, '0x8000'],
+    [Infinity, '0x7c00'],
+    [-Infinity, '0xfc00'],
+    [NaN, '0x7e00'],
+  ])('binds Param.float16(%p) as %s', (value, bits) => {
+    expect(boundBits(Param.float16(value))).toBe(bits);
+  });
+
+  it('binds a numeric string as the number it reads as', () => {
+    expect(boundBits(Param.float16('2047.9' as unknown as number))).toBe('0x6800');
+  });
+
+  it('binds NULL', () => {
+    const ipc = serializeParametersToIPC([Param.float16(null as unknown as number)]);
+    expect(tableFromIPC(ipc).getChildAt(0)!.get(0)).toBeNull();
+  });
+});
+
 describe('String parameter with an unpaired surrogate over Flight', () => {
   // Built at run time so the source file itself stays well-formed.
   const high = String.fromCharCode(0xd83d);
@@ -88,6 +144,11 @@ describe('String parameter with an unpaired surrogate over Flight', () => {
     ['a lone surrogate in a LargeString', Param.largeString(`${high}`)],
     ['a lone surrogate in an untyped string', `x${high}`],
     ['a lone surrogate in a String object', Param.string(new String(`${high}`) as unknown as string)],
+    ['a lone surrogate in an array', Param.string([`a${high}`] as unknown as string)],
+    [
+      'a lone surrogate from toString()',
+      Param.string({ toString: () => `${low}` } as unknown as string),
+    ],
   ])('refuses %s', (_name, param) => {
     expect(outcome(param)).toBe(RANGE_ERROR);
   });
@@ -101,6 +162,11 @@ describe('String parameter with an unpaired surrogate over Flight', () => {
     }
     expect(message).toContain('index 6');
     expect(message).not.toContain('secret');
+  });
+
+  it('binds a value that is not a string as its text, as before', () => {
+    expect(outcome(Param.string(123 as unknown as string))).toBe('bound "123"');
+    expect(outcome(Param.string(true as unknown as string))).toBe('bound "true"');
   });
 
   it.each([

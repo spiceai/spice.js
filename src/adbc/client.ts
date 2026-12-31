@@ -417,6 +417,23 @@ function buildTypedVector(
       arrowType,
     );
   }
+  if (dataType === 'float16') {
+    // Each value was read as a number by convertValue; anything else is left
+    // to Arrow's builder, which reports it.
+    if (values.every((v) => v === null || v === undefined || typeof v === 'number')) {
+      const vector = vectorFromArray(
+        values.map((v) => (typeof v === 'number' ? 0 : null)),
+        new Float16(),
+      );
+      const bits = vector.data[0].values;
+      values.forEach((v, i) => {
+        if (typeof v === 'number') {
+          bits[i] = float16Bits(v);
+        }
+      });
+      return vector;
+    }
+  }
   if (DataType.isDecimal(arrowType)) {
     const { scale, precision, bitWidth } = arrowType;
     const bound = 10n ** BigInt(precision);
@@ -790,30 +807,30 @@ function checkIntegerRange(
   );
 }
 
+const FLOAT16_MAX = 65504;
+const FLOAT32_MAX = 3.4028234663852886e38;
 /** The least magnitude that rounds to Infinity as a Float16 (IEEE 754 binary16). */
 const FLOAT16_OVERFLOW = 65520;
 
-const FLOAT16_MAX = 65504;
-const FLOAT32_MAX = 3.4028234663852886e38;
-
 /**
- * Arrow's Float32 and Float16 builders round a value to the type's width, so a
- * finite number past the type's largest value would be bound as Infinity; the
- * Float16 builder binds some of them as an unrelated finite number.
+ * The number a Float32 or Float16 builder is handed for `value`: the builder
+ * reads a value as Number does and rounds it to the type's width, so a finite
+ * number past the type's largest value would be bound as Infinity. The value
+ * is read once here and the builder gets the number that was checked. A bigint
+ * or Date is returned as given, for the builder to report as it always has.
  */
-function checkFloatWidth(value: unknown, dataType: string): void {
-  if (dataType !== 'float32' && dataType !== 'float16') {
-    return;
+function floatToBind(value: unknown, dataType: string): unknown {
+  if (typeof value === 'bigint' || value instanceof Date) {
+    return value;
   }
   let wide: number;
   try {
-    // The builder reads a value as Number does; it reports a bigint itself.
-    wide = typeof value === 'bigint' ? NaN : Number(value);
+    wide = Number(value);
   } catch {
-    return;
+    return value;
   }
   if (!Number.isFinite(wide)) {
-    return;
+    return wide;
   }
   const overflows =
     dataType === 'float32'
@@ -826,25 +843,76 @@ function checkFloatWidth(value: unknown, dataType: string): void {
       })`,
     );
   }
+  return wide;
+}
+
+/** `value` rounded to a whole number, a tie going to the even one. */
+function roundHalfEven(value: number): number {
+  const floor = Math.floor(value);
+  const rest = value - floor;
+  if (rest !== 0.5) {
+    return rest < 0.5 ? floor : floor + 1;
+  }
+  return floor % 2 === 0 ? floor : floor + 1;
 }
 
 /**
- * A string with an unpaired UTF-16 surrogate has no UTF-8 encoding: the
- * encoder writes U+FFFD in its place, so different text would be bound.
+ * The IEEE 754 binary16 bits nearest to `value` (ties to even). Arrow's own
+ * conversion drops the low bits of the significand without carrying into the
+ * exponent, so it binds 2047.9 as 1024 and 1.9999999 as 1.
  */
-function checkWellFormedString(value: unknown, dataType: string): void {
-  if (dataType !== 'utf8' && dataType !== 'large_utf8') {
-    return;
+export function float16Bits(value: number): number {
+  if (Number.isNaN(value)) {
+    return 0x7e00;
   }
-  if (typeof value !== 'string' && !(value instanceof String)) {
-    return;
+  const sign = value < 0 || Object.is(value, -0) ? 0x8000 : 0;
+  const magnitude = Math.abs(value);
+  if (magnitude >= FLOAT16_OVERFLOW) {
+    return sign | 0x7c00;
   }
-  const index = String(value).search(/\p{Cs}/u);
+  if (magnitude < 2 ** -14) {
+    // Subnormal: a whole count of 2^-24. A count of 1024 is the least normal.
+    return sign | roundHalfEven(magnitude * 2 ** 24);
+  }
+  let exponent = Math.floor(Math.log2(magnitude));
+  if (2 ** exponent > magnitude) {
+    exponent -= 1;
+  } else if (2 ** (exponent + 1) <= magnitude) {
+    exponent += 1;
+  }
+  // Scaling by a power of two is exact, so the rounding sees the true fraction.
+  let fraction = roundHalfEven((magnitude / 2 ** exponent - 1) * 1024);
+  if (fraction === 1024) {
+    exponent += 1;
+    fraction = 0;
+  }
+  return sign | ((exponent + 15) << 10) | fraction;
+}
+
+/**
+ * The text a Utf8 or LargeUtf8 builder encodes for `value`: the builder reads
+ * a value as String does. A string with an unpaired UTF-16 surrogate has no
+ * UTF-8 encoding, and the encoder writes U+FFFD in its place, so different
+ * text would be bound. The value is read once here and the builder gets the
+ * text that was checked. A Date is returned as given (see convertValue).
+ */
+function textToBind(value: unknown): unknown {
+  if (value instanceof Date) {
+    return value;
+  }
+  let text: string;
+  try {
+    text = String(value);
+  } catch {
+    return value;
+  }
+  const index = text.search(/\p{Cs}/u);
   if (index >= 0) {
     throw new ParameterRangeError(
       `Parameter value is not a well-formed string: the UTF-16 surrogate at index ${index} is unpaired, and UTF-8 cannot encode it`,
     );
   }
+  return text;
 }
 
 /**
@@ -865,8 +933,11 @@ function convertValue(value: unknown, dataType: string): unknown {
     );
   }
 
-  checkFloatWidth(value, dataType);
-  checkWellFormedString(value, dataType);
+  if (dataType === 'float32' || dataType === 'float16') {
+    value = floatToBind(value, dataType);
+  } else if (dataType === 'utf8' || dataType === 'large_utf8') {
+    value = textToBind(value);
+  }
 
   // Temporal builders convert Date themselves (see buildTypedVector), at the
   // declared unit. Any other type keeps the historical microsecond encoding.
