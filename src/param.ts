@@ -434,8 +434,8 @@ export default Param;
 
 /**
  * Thrown for a parameter value its transport cannot carry: an integer, date or
- * time count outside the range of its Arrow type, or NaN or Infinity in a JSON
- * (HTTP) request.
+ * time count outside the range of its Arrow type, a FixedSizeBinary value of
+ * another length, or NaN or Infinity in a JSON (HTTP) request.
  */
 export class ParameterRangeError extends RangeError {
   constructor(message: string) {
