@@ -742,8 +742,8 @@ const result = await spiceClient.nsql(
   'What are the average trip distances by payment type?',
   {
     datasets: ['taxi_trips'], // Limit to specific datasets
-    model: 'nql', // Specify the model (default: 'nql')
-    sample_data_enabled: true, // Include sample data in context (default: true)
+    model: 'nql', // Name of a model in the Spicepod; optional when it has exactly one
+    sample_data_enabled: true, // Send sample rows to the model (off when omitted)
   },
 );
 
@@ -761,8 +761,8 @@ Parameters:
 - `query` (required): The natural language query to convert to SQL
 - `options` (optional): Configuration object with the following properties:
   - `datasets` (optional): Array of dataset names to sample from, or `null` to use all datasets
-  - `model` (optional): Name of the model to use for SQL generation (default: `"nql"`)
-  - `sample_data_enabled` (optional): Whether to include sample data in context (default: `true`)
+  - `model` (optional): Name of the model to use for SQL generation. When omitted, the runtime uses the only compatible model in the Spicepod and returns an error if there is not exactly one. Runtimes before v2.0.0 look for a model named `"nql"` instead.
+  - `sample_data_enabled` (optional): Whether to include sample rows from the datasets in the model's context. It can improve the generated SQL at the cost of sending data values to the model. When omitted, the runtime's default applies: `false` from runtime v2.0.0, `true` before it. Pass `false` to keep sampling off on any runtime version.
 
 The response includes:
 
