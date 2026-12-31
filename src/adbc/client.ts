@@ -3,7 +3,7 @@
  * Implements Flight SQL prepared statement protocol for server-side parameter binding
  */
 
-import { ParameterRangeError } from '../param';
+import { ParameterRangeError, markParameterEncodingError } from '../param';
 import {
   DataType,
   Table,
@@ -220,9 +220,24 @@ export function arrowTypeFor(
     case 'decimal128':
     case 'decimal256': {
       const { precision, scale } = fields;
-      return typeof precision === 'number' && typeof scale === 'number'
-        ? new Decimal(scale, precision, dataType === 'decimal256' ? 256 : 128)
-        : undefined;
+      if (typeof precision !== 'number' || typeof scale !== 'number') {
+        return undefined;
+      }
+      const bitWidth = dataType === 'decimal256' ? 256 : 128;
+      const maxPrecision = bitWidth === 256 ? 76 : 38;
+      if (
+        !Number.isInteger(precision) ||
+        !Number.isInteger(scale) ||
+        precision < 1 ||
+        precision > maxPrecision ||
+        scale < 0 ||
+        scale > precision
+      ) {
+        throw new ParameterRangeError(
+          `Decimal${bitWidth} parameter has precision ${precision} and scale ${scale}: precision is a whole number from 1 to ${maxPrecision}, and scale one from 0 to the precision`,
+        );
+      }
+      return new Decimal(scale, precision, bitWidth);
     }
     case 'timestamp':
       switch (fields.unit) {
@@ -296,12 +311,12 @@ export function toUnscaledDecimal(value: unknown, scale: number): bigint {
   const text = typeof value === 'number' ? numberToPlainString(value) : String(value).trim();
   const match = /^([+-])?(\d*)(?:\.(\d*))?$/.exec(text);
   if (!match || (match[2] === '' && (match[3] ?? '') === '')) {
-    throw new Error(`Invalid decimal parameter value: ${text}`);
+    throw new ParameterRangeError(`Invalid decimal parameter value: ${text}`);
   }
   const [, sign, intPart, fracRaw = ''] = match;
   const frac = fracRaw.replace(/0+$/, '');
   if (frac.length > scale) {
-    throw new Error(
+    throw new ParameterRangeError(
       `Decimal parameter ${text} has more than ${scale} fractional digits`,
     );
   }
@@ -312,7 +327,7 @@ export function toUnscaledDecimal(value: unknown, scale: number): bigint {
 
 function numberToPlainString(value: number): string {
   if (!Number.isFinite(value)) {
-    throw new Error(`Invalid decimal parameter value: ${value}`);
+    throw new ParameterRangeError(`Invalid decimal parameter value: ${value}`);
   }
   // Shortest round-trip representation; expand exponent notation.
   const text = String(value);
@@ -328,7 +343,9 @@ function decimalWords(unscaled: bigint, bitWidth: number): Uint32Array {
   const words = new Uint32Array(bitWidth / 32);
   const limit = 1n << BigInt(bitWidth - 1);
   if (unscaled >= limit || unscaled < -limit) {
-    throw new Error(`Decimal parameter overflows a ${bitWidth}-bit decimal`);
+    throw new ParameterRangeError(
+      `Decimal parameter overflows a ${bitWidth}-bit decimal`,
+    );
   }
   let v = BigInt.asUintN(bitWidth, unscaled);
   for (let i = 0; i < words.length; i++) {
@@ -382,7 +399,7 @@ function buildTypedVector(
     raw.forEach((v, i) => {
       if (v === null) return;
       if (v !== BigInt.asIntN(64, v)) {
-        throw new Error(
+        throw new ParameterRangeError(
           `Timestamp parameter ${v} is outside the signed 64-bit range for its unit`,
         );
       }
@@ -442,7 +459,7 @@ function buildTypedVector(
         if (v === null || v === undefined) return null;
         const unscaled = toUnscaledDecimal(v, scale);
         if (unscaled >= bound || unscaled <= -bound) {
-          throw new Error(
+          throw new ParameterRangeError(
             `Decimal parameter ${parameterText(v)} does not fit Decimal(${precision}, ${scale})`,
           );
         }
@@ -1001,6 +1018,20 @@ export function buildParameterColumns(
 }
 
 /**
+ * Runs `encode`, and marks whatever it throws as raised while encoding the
+ * caller's parameters, so the query is not sent over HTTP instead: there the
+ * value has no declared type and would be bound as another one.
+ */
+function encodingParameters<T>(encode: () => T): T {
+  try {
+    return encode();
+  } catch (err) {
+    markParameterEncodingError(err);
+    throw err;
+  }
+}
+
+/**
  * Serializes parameters to Arrow IPC format for DoPut
  */
 export function serializeParametersToIPC(params: readonly unknown[]): Uint8Array {
@@ -1008,8 +1039,10 @@ export function serializeParametersToIPC(params: readonly unknown[]): Uint8Array
     return new Uint8Array(0);
   }
 
-  const { columns, types, options } = buildParameterColumns(params);
-  return tableToIPC(buildParameterTable(columns, types, options));
+  return encodingParameters(() => {
+    const { columns, types, options } = buildParameterColumns(params);
+    return tableToIPC(buildParameterTable(columns, types, options));
+  });
 }
 
 /**
@@ -1053,8 +1086,10 @@ export function serializeNamedParametersToIPC(
     return new Uint8Array(0);
   }
 
-  const { columns, types, options } = buildNamedParameterColumns(params);
-  return tableToIPC(buildParameterTable(columns, types, options));
+  return encodingParameters(() => {
+    const { columns, types, options } = buildNamedParameterColumns(params);
+    return tableToIPC(buildParameterTable(columns, types, options));
+  });
 }
 
 /**

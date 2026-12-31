@@ -432,12 +432,34 @@ export class Param {
 // Re-export for convenience
 export default Param;
 
+const parameterEncodingErrors = new WeakSet<object>();
+
+/** Records that `err` was thrown while encoding a parameter for Arrow Flight. */
+export function markParameterEncodingError(err: unknown): void {
+  if ((typeof err === 'object' && err !== null) || typeof err === 'function') {
+    parameterEncodingErrors.add(err);
+  }
+}
+
+/**
+ * Whether `err` was thrown while encoding a parameter for Arrow Flight, before
+ * the query reached the runtime.
+ */
+export function isParameterEncodingError(err: unknown): boolean {
+  return (
+    err instanceof ParameterRangeError ||
+    (((typeof err === 'object' && err !== null) || typeof err === 'function') &&
+      parameterEncodingErrors.has(err))
+  );
+}
+
 /**
  * Thrown for a parameter value its transport cannot carry: an integer, date or
  * time count outside the range of its Arrow type, a finite number past the
  * range of Float32 or Float16, a string with an unpaired surrogate, a
- * FixedSizeBinary value of another length, or NaN or Infinity in a JSON (HTTP)
- * request.
+ * FixedSizeBinary value of another length, a decimal that is not a number or
+ * does not fit its precision and scale, a timestamp outside the 64-bit range
+ * of its unit, or NaN or Infinity in a JSON (HTTP) request.
  */
 export class ParameterRangeError extends RangeError {
   constructor(message: string) {
