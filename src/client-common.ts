@@ -175,20 +175,42 @@ function isBufferLike(value: unknown): value is BufferLike {
   );
 }
 
+const JSON_INTEGER_MIN = -(2n ** 63n);
+const JSON_INTEGER_MAX = 2n ** 63n - 1n;
+
 /**
+ * Refuses a value a JSON request would have the runtime bind as another one.
  * JSON has no NaN or Infinity: JSON.stringify writes them as `null`, and the
- * runtime would bind NULL in place of the number.
+ * runtime would bind NULL in place of the number. The runtime reads a JSON
+ * integer outside the Int64 range as a Float64, which rounds it.
  */
 function checkJsonNumber(value: unknown, placeholder: string): void {
-  const number = value instanceof Number ? value.valueOf() : value;
-  if (typeof number === 'number' && !Number.isFinite(number)) {
-    // A named placeholder is the caller's own text: keep it short and on one line.
-    const name = placeholder.slice(0, 64).replace(/\p{Cc}/gu, '?');
+  const number =
+    value instanceof Number || value instanceof BigInt ? value.valueOf() : value;
+  const nonFinite = typeof number === 'number' && !Number.isFinite(number);
+  const pastInt64 =
+    typeof number === 'bigint' &&
+    (number < JSON_INTEGER_MIN || number > JSON_INTEGER_MAX);
+  if (!nonFinite && !pastInt64) {
+    return;
+  }
+  // A named placeholder is the caller's own text: keep it short and on one line.
+  const name = placeholder.slice(0, 64).replace(/\p{Cc}/gu, '?');
+  if (nonFinite) {
     throw new ParameterRangeError(
       `Parameter $${name} is ${number}, which a JSON request over HTTP cannot carry; ` +
         'it would be bound as NULL. Arrow Flight binds it as a Float64',
     );
   }
+  let text = String(number);
+  if (text.length > 64) {
+    text = `${text.slice(0, 64)}...`;
+  }
+  throw new ParameterRangeError(
+    `Parameter $${name} is ${text}, outside the Int64 range ` +
+      `(${JSON_INTEGER_MIN} to ${JSON_INTEGER_MAX}) that a JSON request over HTTP carries exactly; ` +
+      'it would be bound as a rounded Float64. Arrow Flight binds a UInt64 given as Param.uint64',
+  );
 }
 
 /**

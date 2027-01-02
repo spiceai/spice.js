@@ -459,7 +459,8 @@ export function isParameterEncodingError(err: unknown): boolean {
  * range of Float32 or Float16, a string with an unpaired surrogate, a
  * FixedSizeBinary value of another length, a decimal that is not a number or
  * does not fit its precision and scale, a timestamp outside the 64-bit range
- * of its unit, or NaN or Infinity in a JSON (HTTP) request.
+ * of its unit, or NaN, Infinity or a bigint outside the Int64 range in a JSON
+ * (HTTP) request.
  */
 export class ParameterRangeError extends RangeError {
   constructor(message: string) {
