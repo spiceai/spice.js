@@ -2,7 +2,13 @@
  * Common SpiceClient implementation supporting both Node.js and Browser environments
  */
 
-import { Table, Vector, tableFromIPC } from 'apache-arrow';
+import {
+  Message,
+  MessageHeader,
+  Table,
+  Vector,
+  tableFromIPC,
+} from 'apache-arrow';
 import type { HttpTlsFiles, PlatformAdapter } from './platform/types';
 import { FlightData, FlightStatus, getIpcMessage } from './flight';
 import {
@@ -208,6 +214,14 @@ function isSqlJsonOptions(
   }
   const signal = (value as SqlJsonOptions).signal;
   return signal !== undefined && typeof signal !== 'string';
+}
+
+/** Whether a Flight message holds a column's dictionary and no rows. */
+function isDictionaryBatch(flightData: FlightData): boolean {
+  return (
+    Message.decode(flightData.dataHeader).headerType ===
+    MessageHeader.DictionaryBatch
+  );
 }
 
 /** The error a Flight query rejects with when its result cannot be decoded. */
@@ -1249,6 +1263,7 @@ export class SpiceClient {
 
     let schema: Buffer | undefined;
     const chunks: Buffer[] = [];
+    const dictionaries: Buffer[] = [];
 
     return new Promise((resolve, reject) => {
       // Cancelling makes the call emit CANCELLED. Reject with the caller's
@@ -1308,16 +1323,20 @@ export class SpiceClient {
           if (!schema) {
             schema = ipcMessage;
           } else if (onData) {
-            isDataAlreadySent = true;
             let chunkTable: Table;
             try {
+              if (isDictionaryBatch(response)) {
+                dictionaries.push(ipcMessage);
+                return;
+              }
               chunkTable = wrapTableForDecimalConversion(
-                tableFromIPC([schema, ipcMessage]),
+                tableFromIPC([schema, ...dictionaries, ipcMessage]),
               );
             } catch (err) {
               abandon(flightDecodeError(err));
               return;
             }
+            isDataAlreadySent = true;
             onData(chunkTable);
           }
         } catch (err) {
